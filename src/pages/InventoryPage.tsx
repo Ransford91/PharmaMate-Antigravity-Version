@@ -1,0 +1,2670 @@
+import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import {
+  Plus,
+  Search,
+  Pencil,
+  Trash2,
+  X,
+  Loader2,
+  Pill,
+  AlertTriangle,
+  Clock,
+  ShieldAlert,
+  CheckCircle2,
+  Package,
+  LayoutGrid,
+  List,
+  RotateCcw,
+  Calendar,
+  Truck,
+  ShoppingCart,
+  MessageCircle,
+  PackagePlus,
+  History,
+  SlidersHorizontal,
+} from 'lucide-react';
+import { MedicineBadges } from '../components/MedicineBadges';
+import { ReceiptModal } from '../components/ReceiptModal';
+import { StockHistoryView } from '../components/StockHistoryView';
+import {
+  formatShortGHS,
+  formatTabletsPerStrip,
+  getBreakBulkConfig,
+  removeBreakBulkConfig,
+  roundUpToNearestHalf,
+  saveBreakBulkConfig,
+  type BreakBulkConfig,
+} from '../lib/breakBulk';
+import {
+  buildSupplierRestockWhatsAppText,
+  buildWhatsAppUrl,
+  formatDate,
+  formatGHS,
+  getExpiryStatus,
+  isLowStock,
+} from '../lib/format';
+import {
+  addMedicine,
+  adjustMedicineStock,
+  createMovementIdempotencyKey,
+  deleteMedicine,
+  loadSaleById,
+  updateMedicine,
+} from '../lib/store';
+import {
+  MEDICINE_CATEGORIES,
+  type Medicine,
+  type MedicineCategory,
+  type Patient,
+  type PharmacyProfile,
+  type Sale,
+  type StockMovementType,
+  type Supplier,
+} from '../types';
+
+export type InventoryAlertFilter = 'all' | 'expired' | 'expiring' | 'low-stock';
+
+type AdjustModalType = Exclude<StockMovementType, 'sale' | 'sale_void' | 'initial_stock'>;
+
+interface InventoryPageProps {
+  profile: PharmacyProfile;
+  medicines: Medicine[];
+  suppliers: Supplier[];
+  patients: Patient[];
+  initialAlertFilter: InventoryAlertFilter;
+  onAlertFilterChange: (filter: InventoryAlertFilter) => void;
+  onSellMedicine: (medicine: Medicine) => void;
+  onRefresh: () => Promise<void>;
+}
+
+interface MedicineFormState {
+  name: string;
+  generic_name: string;
+  brand: string;
+  category: MedicineCategory;
+  strength: string;
+  sell_by_tablet_strip: boolean;
+  pack_price: string;
+  tablets_in_pack: string;
+  strips_in_pack: string;
+  packs_in_stock: string;
+  custom_strip_price: string;
+  custom_tablet_price: string;
+  selling_price: string;
+  cost_price: string;
+  stock_quantity: string;
+  batch_number: string;
+  expiry_date: string;
+  supplier_id: string;
+  supplier_name: string;
+  requires_prescription: boolean;
+}
+
+const EMPTY_FORM: MedicineFormState = {
+  name: '',
+  generic_name: '',
+  brand: '',
+  category: 'Tablets',
+  strength: '',
+  sell_by_tablet_strip: false,
+  pack_price: '',
+  tablets_in_pack: '',
+  strips_in_pack: '',
+  packs_in_stock: '',
+  custom_strip_price: '',
+  custom_tablet_price: '',
+  selling_price: '',
+  cost_price: '',
+  stock_quantity: '',
+  batch_number: '',
+  expiry_date: '',
+  supplier_id: '',
+  supplier_name: '',
+  requires_prescription: false,
+};
+
+export function InventoryPage({
+  profile,
+  medicines,
+  suppliers,
+  patients,
+  initialAlertFilter,
+  onAlertFilterChange,
+  onSellMedicine,
+  onRefresh,
+}: InventoryPageProps) {
+  const [activeTab, setActiveTab] = useState<'medicines' | 'history'>('medicines');
+  const [historyRefreshKey, setHistoryRefreshKey] = useState(0);
+  const [receiptSale, setReceiptSale] = useState<Sale | null>(null);
+  const [receiptLoadError, setReceiptLoadError] = useState('');
+
+  const [search, setSearch] = useState('');
+  const [categoryFilter, setCategoryFilter] = useState<string>('All');
+  const [alertFilter, setAlertFilter] = useState<InventoryAlertFilter>(initialAlertFilter);
+  const [viewMode, setViewMode] = useState<'grid' | 'table'>('grid');
+
+  const [formOpen, setFormOpen] = useState(false);
+  const [editingMed, setEditingMed] = useState<Medicine | null>(null);
+  const [form, setForm] = useState<MedicineFormState>(EMPTY_FORM);
+  const [looseTablets, setLooseTablets] = useState(0);
+  const [showCustomPrices, setShowCustomPrices] = useState(false);
+  const [formError, setFormError] = useState('');
+  const [saving, setSaving] = useState(false);
+
+  const [deletingMed, setDeletingMed] = useState<Medicine | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState('');
+
+  // Quick Restock modal state
+  const [restockMed, setRestockMed] = useState<Medicine | null>(null);
+  const [restockQty, setRestockQty] = useState('');
+  const [restockBatch, setRestockBatch] = useState('');
+  const [restockExpiry, setRestockExpiry] = useState('');
+  const [restockIdemKey, setRestockIdemKey] = useState('');
+  const [restockSaving, setRestockSaving] = useState(false);
+  const [restockError, setRestockError] = useState('');
+
+  // Adjust Stock modal state (manual adjustment, damaged, expired, customer return)
+  const [adjustMed, setAdjustMed] = useState<Medicine | null>(null);
+  const [adjustType, setAdjustType] = useState<AdjustModalType>('manual_adjustment');
+  const [adjustDirection, setAdjustDirection] = useState<'add' | 'remove'>('remove');
+  const [adjustQty, setAdjustQty] = useState('');
+  const [adjustReason, setAdjustReason] = useState('');
+  const [adjustNotes, setAdjustNotes] = useState('');
+  const [adjustIdemKey, setAdjustIdemKey] = useState('');
+  const [adjustSaving, setAdjustSaving] = useState(false);
+  const [adjustError, setAdjustError] = useState('');
+
+  useEffect(() => {
+    if (!formOpen && !deletingMed && !restockMed && !adjustMed) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (adjustMed && !adjustSaving) setAdjustMed(null);
+        else if (restockMed && !restockSaving) setRestockMed(null);
+        else if (deletingMed && !deleting) setDeletingMed(null);
+        else if (formOpen && !saving) setFormOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [formOpen, deletingMed, restockMed, adjustMed, saving, deleting, restockSaving, adjustSaving]);
+
+  const formatStockDisplay = (med: Medicine, bulkConfig: BreakBulkConfig | null) => {
+    if (!bulkConfig) return String(med.stock_quantity);
+    const fullPacks = Math.floor(med.stock_quantity / bulkConfig.tabletsInPack);
+    const rem = med.stock_quantity % bulkConfig.tabletsInPack;
+    if (fullPacks === 0) return `${med.stock_quantity} tabs`;
+    return rem > 0
+      ? `${med.stock_quantity} tabs (${fullPacks}p + ${rem})`
+      : `${med.stock_quantity} tabs (${fullPacks}p)`;
+  };
+
+  const hasActiveFilters =
+    search.trim() !== '' || categoryFilter !== 'All' || alertFilter !== 'all';
+
+  const clearAllFilters = () => {
+    setSearch('');
+    setCategoryFilter('All');
+    setFilter('all');
+  };
+
+  const setFilter = (next: InventoryAlertFilter) => {
+    setAlertFilter(next);
+    onAlertFilterChange(next);
+  };
+
+  const counts = useMemo(() => {
+    return {
+      expired: medicines.filter((m) => getExpiryStatus(m.expiry_date) === 'expired').length,
+      expiring: medicines.filter((m) => getExpiryStatus(m.expiry_date) === 'expiring').length,
+      lowStock: medicines.filter((m) => isLowStock(m.stock_quantity)).length,
+      outOfStock: medicines.filter((m) => m.stock_quantity <= 0).length,
+    };
+  }, [medicines]);
+
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return medicines.filter((med) => {
+      if (categoryFilter !== 'All' && med.category !== categoryFilter) {
+        return false;
+      }
+      if (alertFilter === 'expired' && getExpiryStatus(med.expiry_date) !== 'expired') {
+        return false;
+      }
+      if (alertFilter === 'expiring' && getExpiryStatus(med.expiry_date) !== 'expiring') {
+        return false;
+      }
+      if (alertFilter === 'low-stock' && !isLowStock(med.stock_quantity)) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        med.name.toLowerCase().includes(q) ||
+        med.generic_name.toLowerCase().includes(q) ||
+        med.brand.toLowerCase().includes(q) ||
+        med.batch_number.toLowerCase().includes(q)
+      );
+    });
+  }, [medicines, search, categoryFilter, alertFilter]);
+
+  const openAddModal = () => {
+    setEditingMed(null);
+    setForm(EMPTY_FORM);
+    setLooseTablets(0);
+    setShowCustomPrices(false);
+    setFormError('');
+    setFormOpen(true);
+  };
+
+  const openEditModal = (med: Medicine) => {
+    const bulkCfg = getBreakBulkConfig(med.id);
+    setEditingMed(med);
+    if (bulkCfg) {
+      const autoStrip = roundUpToNearestHalf(
+        (bulkCfg.packPrice / bulkCfg.stripsInPack) * 1.25
+      );
+      const autoTablet = roundUpToNearestHalf(
+        (bulkCfg.packPrice / bulkCfg.tabletsInPack) * 1.5
+      );
+      const isCustomized =
+        bulkCfg.stripPrice !== autoStrip || bulkCfg.tabletPrice !== autoTablet;
+      const estimatedPacks = Math.floor(med.stock_quantity / bulkCfg.tabletsInPack);
+      const remainder = med.stock_quantity % bulkCfg.tabletsInPack;
+
+      setLooseTablets(remainder);
+      setForm({
+        ...EMPTY_FORM,
+        name: med.name,
+        generic_name: med.generic_name,
+        brand: med.brand,
+        category: med.category,
+        strength: med.strength,
+        sell_by_tablet_strip: true,
+        pack_price: String(bulkCfg.packPrice),
+        tablets_in_pack: String(bulkCfg.tabletsInPack),
+        strips_in_pack: String(bulkCfg.stripsInPack),
+        packs_in_stock: String(estimatedPacks),
+        custom_strip_price: isCustomized ? String(bulkCfg.stripPrice) : '',
+        custom_tablet_price: isCustomized ? String(bulkCfg.tabletPrice) : '',
+        selling_price: String(med.selling_price),
+        cost_price: String(med.cost_price),
+        stock_quantity: String(med.stock_quantity),
+        batch_number: med.batch_number,
+        expiry_date: med.expiry_date,
+        supplier_id: med.supplier_id ?? '',
+        supplier_name: med.supplier_name,
+        requires_prescription: med.requires_prescription,
+      });
+      setShowCustomPrices(isCustomized);
+    } else {
+      setLooseTablets(0);
+      setForm({
+        ...EMPTY_FORM,
+        name: med.name,
+        generic_name: med.generic_name,
+        brand: med.brand,
+        category: med.category,
+        strength: med.strength,
+        selling_price: String(med.selling_price),
+        cost_price: String(med.cost_price),
+        stock_quantity: String(med.stock_quantity),
+        batch_number: med.batch_number,
+        expiry_date: med.expiry_date,
+        supplier_id: med.supplier_id ?? '',
+        supplier_name: med.supplier_name,
+        requires_prescription: med.requires_prescription,
+      });
+      setShowCustomPrices(false);
+    }
+    setFormError('');
+    setFormOpen(true);
+  };
+
+  const bulkCalc = useMemo(() => {
+    const packPrice = Number(form.pack_price);
+    const tabletsInPack = Number(form.tablets_in_pack);
+    const stripsInPack = Number(form.strips_in_pack);
+    const packsInStock = Number(form.packs_in_stock);
+
+    const hasValidPack =
+      Number.isFinite(packPrice) &&
+      packPrice > 0 &&
+      Number.isFinite(tabletsInPack) &&
+      tabletsInPack > 0 &&
+      Number.isFinite(stripsInPack) &&
+      stripsInPack > 0 &&
+      stripsInPack <= tabletsInPack;
+
+    const tabletsPerStrip = hasValidPack ? tabletsInPack / stripsInPack : 0;
+    const autoStripPrice = hasValidPack
+      ? roundUpToNearestHalf((packPrice / stripsInPack) * 1.25)
+      : 0;
+    const autoTabletPrice = hasValidPack
+      ? roundUpToNearestHalf((packPrice / tabletsInPack) * 1.5)
+      : 0;
+    const totalTablets =
+      Number.isFinite(tabletsInPack) &&
+      tabletsInPack > 0 &&
+      Number.isFinite(packsInStock) &&
+      packsInStock >= 0 &&
+      form.packs_in_stock.trim() !== ''
+        ? Math.round(packsInStock * tabletsInPack) + looseTablets
+        : 0;
+
+    const stripPrice =
+      showCustomPrices && form.custom_strip_price.trim() !== ''
+        ? Number(form.custom_strip_price)
+        : autoStripPrice;
+    const tabletPrice =
+      showCustomPrices && form.custom_tablet_price.trim() !== ''
+        ? Number(form.custom_tablet_price)
+        : autoTabletPrice;
+
+    return {
+      hasValidPack,
+      tabletsPerStrip,
+      autoStripPrice,
+      autoTabletPrice,
+      stripPrice: Number.isFinite(stripPrice) ? stripPrice : autoStripPrice,
+      tabletPrice: Number.isFinite(tabletPrice) ? tabletPrice : autoTabletPrice,
+      totalTablets,
+      hasStock:
+        Number.isFinite(tabletsInPack) &&
+        tabletsInPack > 0 &&
+        form.packs_in_stock.trim() !== '' &&
+        Number.isFinite(packsInStock) &&
+        packsInStock >= 0,
+    };
+  }, [
+    form.pack_price,
+    form.tablets_in_pack,
+    form.strips_in_pack,
+    form.packs_in_stock,
+    form.custom_strip_price,
+    form.custom_tablet_price,
+    showCustomPrices,
+    looseTablets,
+  ]);
+
+  const handleToggleBulk = (enabled: boolean) => {
+    setFormError('');
+    setShowCustomPrices(false);
+    if (!enabled) setLooseTablets(0);
+    setForm((prev) => ({
+      ...prev,
+      sell_by_tablet_strip: enabled,
+      custom_strip_price: '',
+      custom_tablet_price: '',
+    }));
+  };
+
+  const handleToggleCustomPrices = () => {
+    if (!showCustomPrices) {
+      setForm((prev) => ({
+        ...prev,
+        custom_strip_price: String(bulkCalc.autoStripPrice),
+        custom_tablet_price: String(bulkCalc.autoTabletPrice),
+      }));
+      setShowCustomPrices(true);
+    } else {
+      setForm((prev) => ({
+        ...prev,
+        custom_strip_price: '',
+        custom_tablet_price: '',
+      }));
+      setShowCustomPrices(false);
+    }
+  };
+
+  const handleSave = async (e: FormEvent) => {
+    e.preventDefault();
+    setFormError('');
+
+    if (!form.name.trim()) return setFormError('Medicine Name is required.');
+    if (!form.generic_name.trim()) return setFormError('Generic Name is required.');
+    if (!form.batch_number.trim()) return setFormError('Batch Number is required.');
+    if (!form.expiry_date) return setFormError('Expiry Date is required.');
+
+    let sellingPrice: number;
+    let costPrice: number;
+    let stockQty: number;
+
+    if (form.sell_by_tablet_strip) {
+      const packPrice = Number(form.pack_price);
+      const tabletsInPack = Number(form.tablets_in_pack);
+      const stripsInPack = Number(form.strips_in_pack);
+      const packsInStock = Number(form.packs_in_stock);
+
+      if (!Number.isFinite(packPrice) || packPrice <= 0) {
+        return setFormError('Please enter a valid Pack Price.');
+      }
+      if (!Number.isInteger(tabletsInPack) || tabletsInPack <= 0) {
+        return setFormError('Please enter a valid number of Tablets in 1 Pack.');
+      }
+      if (!Number.isInteger(stripsInPack) || stripsInPack <= 0) {
+        return setFormError('Please enter a valid number of Strips in 1 Pack.');
+      }
+      if (stripsInPack > tabletsInPack) {
+        return setFormError('Strips in 1 Pack cannot be more than Tablets in 1 Pack.');
+      }
+      if (
+        form.packs_in_stock.trim() === '' ||
+        !Number.isInteger(packsInStock) ||
+        packsInStock < 0
+      ) {
+        return setFormError('Please enter how many packs you have in stock.');
+      }
+      if (
+        showCustomPrices &&
+        (!Number.isFinite(bulkCalc.stripPrice) ||
+          bulkCalc.stripPrice < 0 ||
+          !Number.isFinite(bulkCalc.tabletPrice) ||
+          bulkCalc.tabletPrice < 0)
+      ) {
+        return setFormError('Please enter valid Strip and Tablet prices.');
+      }
+
+      // UI-only: saves compatible values into existing Supabase columns without schema changes.
+      sellingPrice = bulkCalc.tabletPrice;
+      costPrice = editingMed ? editingMed.cost_price : 0;
+      stockQty = packsInStock * tabletsInPack + looseTablets;
+    } else {
+      sellingPrice = Number(form.selling_price);
+      costPrice = form.cost_price.trim() === '' ? 0 : Number(form.cost_price);
+      stockQty = Number(form.stock_quantity);
+
+      if (!Number.isFinite(sellingPrice) || sellingPrice < 0) {
+        return setFormError('Please enter a valid Selling Price.');
+      }
+      if (!Number.isFinite(costPrice) || costPrice < 0) {
+        return setFormError('Please enter a valid Cost Price.');
+      }
+      if (!Number.isInteger(stockQty) || stockQty < 0) {
+        return setFormError('Please enter a valid whole number for Stock Quantity.');
+      }
+    }
+
+    const matchedSupplier = form.supplier_id
+      ? suppliers.find((s) => s.id === form.supplier_id)
+      : undefined;
+
+    setSaving(true);
+    try {
+      const payload = {
+        name: form.name,
+        generic_name: form.generic_name,
+        brand: form.brand,
+        category: form.category,
+        strength: form.strength,
+        selling_price: sellingPrice,
+        cost_price: costPrice,
+        stock_quantity: stockQty,
+        batch_number: form.batch_number,
+        expiry_date: form.expiry_date,
+        supplier_id: matchedSupplier ? matchedSupplier.id : null,
+        supplier_name: matchedSupplier ? matchedSupplier.name : form.supplier_name,
+        requires_prescription: form.requires_prescription,
+      };
+      const saved = editingMed
+        ? await updateMedicine(editingMed.id, {
+            ...payload,
+            // Preserve current stock during metadata edit; record stock changes atomically below.
+            stock_quantity: editingMed.stock_quantity,
+          })
+        : await addMedicine(payload);
+
+      if (editingMed && stockQty !== editingMed.stock_quantity) {
+        const delta = stockQty - editingMed.stock_quantity;
+        await adjustMedicineStock({
+          medicineId: editingMed.id,
+          movementType: 'manual_adjustment',
+          quantityChange: delta,
+          reason: 'Updated from Edit Medicine',
+          notes: `Changed from ${editingMed.stock_quantity} to ${stockQty}`,
+          idempotencyKey: createMovementIdempotencyKey('edit_med'),
+        });
+      }
+
+      if (form.sell_by_tablet_strip) {
+        saveBreakBulkConfig(saved.id, {
+          packPrice: Number(form.pack_price),
+          tabletsInPack: Number(form.tablets_in_pack),
+          stripsInPack: Number(form.strips_in_pack),
+          tabletsPerStrip: Number(form.tablets_in_pack) / Number(form.strips_in_pack),
+          stripPrice: bulkCalc.stripPrice,
+          tabletPrice: bulkCalc.tabletPrice,
+        });
+      } else {
+        removeBreakBulkConfig(saved.id);
+      }
+
+      setFormOpen(false);
+      setHistoryRefreshKey((k) => k + 1);
+      await onRefresh();
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : 'Unable to save medicine.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!deletingMed) return;
+    setDeleting(true);
+    setDeleteError('');
+    try {
+      await deleteMedicine(deletingMed.id);
+      removeBreakBulkConfig(deletingMed.id);
+      setDeletingMed(null);
+      await onRefresh();
+    } catch (err) {
+      setDeleteError(err instanceof Error ? err.message : 'Unable to delete medicine.');
+    } finally {
+      setDeleting(false);
+    }
+  };
+
+  const findSupplierForMedicine = (med: Medicine): Supplier | undefined => {
+    if (med.supplier_id) {
+      const byId = suppliers.find((s) => s.id === med.supplier_id);
+      if (byId) return byId;
+    }
+    if (med.supplier_name.trim()) {
+      const lower = med.supplier_name.trim().toLowerCase();
+      return suppliers.find((s) => s.name.trim().toLowerCase() === lower);
+    }
+    return undefined;
+  };
+
+  const handleWhatsAppReorderItem = (med: Medicine) => {
+    const matched = findSupplierForMedicine(med);
+    const targetSupplier: Supplier = matched ?? {
+      id: '',
+      name: med.supplier_name.trim() || 'Supplier',
+      phone: '',
+      location: '',
+      created_at: '',
+    };
+    const msg = buildSupplierRestockWhatsAppText(targetSupplier, profile, [med]);
+    const url = buildWhatsAppUrl(msg, matched?.phone || undefined);
+    window.open(url, '_blank', 'noopener,noreferrer');
+  };
+
+  const lowStockBySupplier = useMemo(() => {
+    const lowItems = medicines.filter((m) => isLowStock(m.stock_quantity));
+    const groups = new Map<string, { supplier: Supplier; items: Medicine[] }>();
+    const unassigned: Medicine[] = [];
+
+    for (const med of lowItems) {
+      const matched = findSupplierForMedicine(med);
+      if (!matched) {
+        unassigned.push(med);
+        continue;
+      }
+      const existing = groups.get(matched.id) ?? { supplier: matched, items: [] };
+      existing.items.push(med);
+      groups.set(matched.id, existing);
+    }
+
+    return {
+      groups: Array.from(groups.values()),
+      unassigned,
+    };
+  }, [medicines, suppliers]);
+
+  const openRestockModal = (med: Medicine) => {
+    setRestockMed(med);
+    setRestockQty('');
+    setRestockBatch(med.batch_number);
+    setRestockExpiry(med.expiry_date);
+    setRestockIdemKey(createMovementIdempotencyKey('restock'));
+    setRestockError('');
+  };
+
+  const openAdjustModal = (
+    med: Medicine,
+    initialType: AdjustModalType = 'manual_adjustment'
+  ) => {
+    setAdjustMed(med);
+    setAdjustType(initialType);
+    setAdjustDirection(
+      initialType === 'stock_received' || initialType === 'customer_return'
+        ? 'add'
+        : 'remove'
+    );
+    setAdjustQty('');
+    setAdjustReason('');
+    setAdjustNotes('');
+    setAdjustIdemKey(createMovementIdempotencyKey('adjust'));
+    setAdjustError('');
+  };
+
+  const handleOpenSaleReceipt = async (saleId: string) => {
+    setReceiptLoadError('');
+    try {
+      const sale = await loadSaleById(saleId);
+      if (!sale) {
+        setReceiptLoadError('The related sale receipt could not be found.');
+        return;
+      }
+      setReceiptSale(sale);
+    } catch (err) {
+      setReceiptLoadError(
+        err instanceof Error ? err.message : 'Could not open the related receipt.'
+      );
+    }
+  };
+
+  const adjustSignedDelta = (() => {
+    const n = Number(adjustQty);
+    if (!Number.isInteger(n) || n <= 0) return 0;
+    if (adjustType === 'stock_received' || adjustType === 'customer_return') return n;
+    if (adjustType === 'damaged' || adjustType === 'expired') return -n;
+    return adjustDirection === 'add' ? n : -n;
+  })();
+
+  const handleConfirmAdjust = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!adjustMed) return;
+    setAdjustError('');
+
+    const qtyNum = Number(adjustQty);
+    if (!Number.isInteger(qtyNum) || qtyNum <= 0) {
+      return setAdjustError('Please enter a whole number greater than 0.');
+    }
+
+    const delta = adjustSignedDelta;
+    if (adjustMed.stock_quantity + delta < 0) {
+      return setAdjustError(
+        `Cannot remove ${Math.abs(delta)} — only ${adjustMed.stock_quantity} available.`
+      );
+    }
+
+    const cleanReason = adjustReason.trim();
+    if (!cleanReason) {
+      return setAdjustError('Please provide a reason for this stock movement.');
+    }
+
+    setAdjustSaving(true);
+    try {
+      await adjustMedicineStock({
+        medicineId: adjustMed.id,
+        movementType: adjustType,
+        quantityChange: delta,
+        reason: cleanReason,
+        notes: adjustNotes,
+        idempotencyKey: adjustIdemKey || createMovementIdempotencyKey('adjust'),
+      });
+      setAdjustMed(null);
+      setHistoryRefreshKey((k) => k + 1);
+      await onRefresh();
+    } catch (err) {
+      setAdjustError(err instanceof Error ? err.message : 'Unable to adjust stock.');
+    } finally {
+      setAdjustSaving(false);
+    }
+  };
+
+  const restockBulkConfig = restockMed ? getBreakBulkConfig(restockMed.id) : null;
+  const restockAddedUnits = (() => {
+    const n = Number(restockQty);
+    if (!Number.isFinite(n) || n <= 0) return 0;
+    return Math.round(n) * (restockBulkConfig ? restockBulkConfig.tabletsInPack : 1);
+  })();
+  const restockNewTotal = (restockMed?.stock_quantity ?? 0) + restockAddedUnits;
+
+  const handleConfirmRestock = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!restockMed) return;
+    setRestockError('');
+
+    const qtyNum = Number(restockQty);
+    if (!Number.isInteger(qtyNum) || qtyNum <= 0) {
+      return setRestockError(
+        restockBulkConfig
+          ? 'Please enter how many whole packs arrived (at least 1).'
+          : 'Please enter how many units arrived (at least 1).'
+      );
+    }
+    if (!restockBatch.trim()) {
+      return setRestockError('Batch Number is required.');
+    }
+    if (!restockExpiry) {
+      return setRestockError('Expiry Date is required.');
+    }
+
+    setRestockSaving(true);
+    try {
+      const added = qtyNum * (restockBulkConfig ? restockBulkConfig.tabletsInPack : 1);
+      await adjustMedicineStock({
+        medicineId: restockMed.id,
+        movementType: 'stock_received',
+        quantityChange: added,
+        reason: 'Quick Restock',
+        notes: restockBulkConfig ? `${qtyNum} pack(s) received` : `${added} unit(s) received`,
+        newBatchNumber: restockBatch.trim(),
+        newExpiryDate: restockExpiry,
+        idempotencyKey: restockIdemKey || createMovementIdempotencyKey('restock'),
+      });
+      setRestockMed(null);
+      setHistoryRefreshKey((k) => k + 1);
+      await onRefresh();
+    } catch (err) {
+      setRestockError(err instanceof Error ? err.message : 'Unable to update stock.');
+    } finally {
+      setRestockSaving(false);
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      {/* Header */}
+      <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+        <div>
+          <h1 className="text-2xl font-extrabold tracking-tight text-slate-900 dark:text-slate-100 sm:text-3xl">
+            Medicines
+          </h1>
+          <p className="mt-0.5 text-sm font-medium text-slate-500 dark:text-slate-400">
+            Manage stock levels, batches, expiry dates, and audit history
+          </p>
+        </div>
+        {activeTab === 'medicines' && (
+          <button
+            type="button"
+            onClick={openAddModal}
+            className="flex min-h-14 shrink-0 items-center justify-center gap-2 rounded-2xl bg-teal-700 px-6 py-3.5 text-base font-extrabold text-white shadow-lg shadow-teal-700/20 transition hover:bg-teal-800 active:scale-[0.99] dark:bg-teal-600 dark:hover:bg-teal-500"
+          >
+            <Plus className="h-5 w-5 stroke-[2.5]" />
+            Add Medicine
+          </button>
+        )}
+      </div>
+
+      {/* View Tabs: Medicines | Stock History */}
+      <div
+        role="tablist"
+        aria-label="Inventory sections"
+        className="inline-grid w-full grid-cols-2 gap-1 rounded-2xl bg-white p-1.5 shadow-xs ring-1 ring-slate-200 dark:bg-slate-900 dark:ring-slate-800 sm:w-auto"
+      >
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'medicines'}
+          onClick={() => setActiveTab('medicines')}
+          className={`flex min-h-11 items-center justify-center gap-2 rounded-xl px-5 text-sm font-extrabold transition ${
+            activeTab === 'medicines'
+              ? 'bg-teal-700 text-white shadow-xs dark:bg-teal-600'
+              : 'text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white'
+          }`}
+        >
+          <Package className="h-4 w-4" />
+          Medicines
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'history'}
+          onClick={() => setActiveTab('history')}
+          className={`flex min-h-11 items-center justify-center gap-2 rounded-xl px-5 text-sm font-extrabold transition ${
+            activeTab === 'history'
+              ? 'bg-teal-700 text-white shadow-xs dark:bg-teal-600'
+              : 'text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white'
+          }`}
+        >
+          <History className="h-4 w-4" />
+          Stock History
+        </button>
+      </div>
+
+      {receiptLoadError && (
+        <div className="flex items-center justify-between gap-2 rounded-2xl border border-red-200 bg-red-50 px-4 py-3 text-sm font-bold text-red-700 dark:border-red-800/70 dark:bg-red-950/55 dark:text-red-300">
+          <span>{receiptLoadError}</span>
+          <button
+            type="button"
+            onClick={() => setReceiptLoadError('')}
+            className="rounded-lg p-1 hover:bg-red-100 dark:hover:bg-red-900/50"
+            aria-label="Dismiss error"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      )}
+
+      {activeTab === 'history' ? (
+        <StockHistoryView
+          profile={profile}
+          medicines={medicines}
+          refreshKey={historyRefreshKey}
+          onOpenSaleReceipt={(saleId) => void handleOpenSaleReceipt(saleId)}
+        />
+      ) : (
+        <>
+
+      {/* Interactive Summary / Quick-Filter Cards */}
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4 lg:gap-4">
+        {/* All Stock */}
+        <button
+          type="button"
+          aria-pressed={alertFilter === 'all'}
+          onClick={() => setFilter('all')}
+          className={`group relative flex flex-col justify-between overflow-hidden rounded-3xl border p-4 text-left transition-all duration-150 active:scale-[0.99] sm:p-5 ${
+            alertFilter === 'all'
+              ? 'border-teal-600 bg-gradient-to-br from-teal-50/90 via-white to-white shadow-md shadow-teal-900/5 ring-2 ring-teal-600/20 dark:border-teal-500 dark:from-teal-950/60 dark:via-slate-900 dark:to-slate-900 dark:ring-teal-500/25'
+              : 'border-slate-200/90 bg-white shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-teal-300 hover:shadow-sm dark:border-slate-800 dark:bg-slate-900 dark:hover:border-teal-700'
+          }`}
+        >
+          <div className="flex w-full items-start justify-between gap-2">
+            <p
+              className={`text-xs font-bold uppercase tracking-wider ${
+                alertFilter === 'all'
+                  ? 'text-teal-800 dark:text-teal-300'
+                  : 'text-slate-500 dark:text-slate-400'
+              }`}
+            >
+              All Stock
+            </p>
+            <div
+              className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl transition sm:h-11 sm:w-11 ${
+                alertFilter === 'all'
+                  ? 'bg-teal-700 text-white shadow-sm shadow-teal-700/25 dark:bg-teal-500 dark:text-slate-950'
+                  : 'bg-teal-50 text-teal-700 group-hover:bg-teal-100 dark:bg-teal-950/70 dark:text-teal-300'
+              }`}
+            >
+              <Package className="h-5 w-5" />
+            </div>
+          </div>
+          <p className="mt-2.5 text-3xl font-extrabold tracking-tight text-slate-950 tabular-nums dark:text-slate-100">
+            {medicines.length}
+          </p>
+          <div className="mt-2 flex w-full items-center justify-between gap-2">
+            <span className="truncate text-xs font-medium text-slate-500 dark:text-slate-400">
+              Total medicines
+            </span>
+            {alertFilter === 'all' && (
+              <span className="shrink-0 rounded-full bg-teal-100 px-2 py-0.5 text-[10px] font-bold text-teal-800 dark:bg-teal-900/80 dark:text-teal-200">
+                Active
+              </span>
+            )}
+          </div>
+        </button>
+
+        {/* Low Stock */}
+        <button
+          type="button"
+          aria-pressed={alertFilter === 'low-stock'}
+          onClick={() => setFilter('low-stock')}
+          className={`group relative flex flex-col justify-between overflow-hidden rounded-3xl border p-4 text-left transition-all duration-150 active:scale-[0.99] sm:p-5 ${
+            alertFilter === 'low-stock'
+              ? 'border-red-500 bg-gradient-to-br from-red-50 via-white to-white shadow-md shadow-red-900/5 ring-2 ring-red-500/20 dark:border-red-500 dark:from-red-950/55 dark:via-slate-900 dark:to-slate-900 dark:ring-red-500/25'
+              : counts.lowStock > 0
+                ? 'border-slate-200/90 bg-white shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-red-300 hover:shadow-sm dark:border-slate-800 dark:bg-slate-900 dark:hover:border-red-700/80'
+                : 'border-slate-200/90 bg-white shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-emerald-300 dark:border-slate-800 dark:bg-slate-900 dark:hover:border-emerald-700'
+          }`}
+        >
+          <div className="flex w-full items-start justify-between gap-2">
+            <p
+              className={`text-xs font-bold uppercase tracking-wider ${
+                alertFilter === 'low-stock'
+                  ? 'text-red-700 dark:text-red-300'
+                  : 'text-slate-500 dark:text-slate-400'
+              }`}
+            >
+              Low Stock
+            </p>
+            <div
+              className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl transition sm:h-11 sm:w-11 ${
+                counts.lowStock === 0
+                  ? alertFilter === 'low-stock'
+                    ? 'bg-emerald-600 text-white shadow-sm'
+                    : 'bg-emerald-50 text-emerald-600 dark:bg-emerald-950/70 dark:text-emerald-400'
+                  : alertFilter === 'low-stock'
+                    ? 'bg-red-600 text-white shadow-sm shadow-red-600/25'
+                    : 'bg-red-50 text-red-600 group-hover:bg-red-100 dark:bg-red-950/70 dark:text-red-400'
+              }`}
+            >
+              {counts.lowStock > 0 ? (
+                <AlertTriangle className="h-5 w-5" />
+              ) : (
+                <CheckCircle2 className="h-5 w-5" />
+              )}
+            </div>
+          </div>
+          <p
+            className={`mt-2.5 text-3xl font-extrabold tracking-tight tabular-nums ${
+              counts.lowStock > 0
+                ? 'text-red-600 dark:text-red-400'
+                : 'text-emerald-600 dark:text-emerald-400'
+            }`}
+          >
+            {counts.lowStock}
+          </p>
+          <div className="mt-2 flex w-full items-center justify-between gap-2">
+            <span className="truncate text-xs font-medium text-slate-500 dark:text-slate-400">
+              {counts.lowStock === 0
+                ? 'Well stocked'
+                : counts.outOfStock > 0
+                  ? `${counts.outOfStock} out of stock`
+                  : 'Below 5 units'}
+            </span>
+            {alertFilter === 'low-stock' && (
+              <span className="shrink-0 rounded-full bg-red-100 px-2 py-0.5 text-[10px] font-bold text-red-700 dark:bg-red-900/70 dark:text-red-200">
+                Active
+              </span>
+            )}
+          </div>
+        </button>
+
+        {/* Expiring (30d) */}
+        <button
+          type="button"
+          aria-pressed={alertFilter === 'expiring'}
+          onClick={() => setFilter('expiring')}
+          className={`group relative flex flex-col justify-between overflow-hidden rounded-3xl border p-4 text-left transition-all duration-150 active:scale-[0.99] sm:p-5 ${
+            alertFilter === 'expiring'
+              ? 'border-orange-500 bg-gradient-to-br from-orange-50 via-white to-white shadow-md shadow-orange-900/5 ring-2 ring-orange-500/20 dark:border-orange-500 dark:from-orange-950/55 dark:via-slate-900 dark:to-slate-900 dark:ring-orange-500/25'
+              : counts.expiring > 0
+                ? 'border-slate-200/90 bg-white shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-orange-300 hover:shadow-sm dark:border-slate-800 dark:bg-slate-900 dark:hover:border-orange-700/80'
+                : 'border-slate-200/90 bg-white shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-emerald-300 dark:border-slate-800 dark:bg-slate-900 dark:hover:border-emerald-700'
+          }`}
+        >
+          <div className="flex w-full items-start justify-between gap-2">
+            <p
+              className={`text-xs font-bold uppercase tracking-wider ${
+                alertFilter === 'expiring'
+                  ? 'text-orange-700 dark:text-orange-300'
+                  : 'text-slate-500 dark:text-slate-400'
+              }`}
+            >
+              Expiring (30d)
+            </p>
+            <div
+              className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl transition sm:h-11 sm:w-11 ${
+                counts.expiring === 0
+                  ? alertFilter === 'expiring'
+                    ? 'bg-emerald-600 text-white shadow-sm'
+                    : 'bg-emerald-50 text-emerald-600 dark:bg-emerald-950/70 dark:text-emerald-400'
+                  : alertFilter === 'expiring'
+                    ? 'bg-orange-500 text-white shadow-sm shadow-orange-500/25'
+                    : 'bg-orange-50 text-orange-600 group-hover:bg-orange-100 dark:bg-orange-950/70 dark:text-orange-400'
+              }`}
+            >
+              {counts.expiring > 0 ? (
+                <Clock className="h-5 w-5" />
+              ) : (
+                <CheckCircle2 className="h-5 w-5" />
+              )}
+            </div>
+          </div>
+          <p
+            className={`mt-2.5 text-3xl font-extrabold tracking-tight tabular-nums ${
+              counts.expiring > 0
+                ? 'text-orange-600 dark:text-orange-400'
+                : 'text-emerald-600 dark:text-emerald-400'
+            }`}
+          >
+            {counts.expiring}
+          </p>
+          <div className="mt-2 flex w-full items-center justify-between gap-2">
+            <span className="truncate text-xs font-medium text-slate-500 dark:text-slate-400">
+              {counts.expiring > 0 ? 'Sell soon or check' : 'All stock fresh'}
+            </span>
+            {alertFilter === 'expiring' && (
+              <span className="shrink-0 rounded-full bg-orange-100 px-2 py-0.5 text-[10px] font-bold text-orange-800 dark:bg-orange-900/70 dark:text-orange-200">
+                Active
+              </span>
+            )}
+          </div>
+        </button>
+
+        {/* Expired */}
+        <button
+          type="button"
+          aria-pressed={alertFilter === 'expired'}
+          onClick={() => setFilter('expired')}
+          className={`group relative flex flex-col justify-between overflow-hidden rounded-3xl border p-4 text-left transition-all duration-150 active:scale-[0.99] sm:p-5 ${
+            alertFilter === 'expired'
+              ? 'border-red-600 bg-red-600 text-white shadow-md shadow-red-600/20 ring-2 ring-red-500/30'
+              : counts.expired > 0
+                ? 'border-slate-200/90 bg-white shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-red-300 hover:shadow-sm dark:border-slate-800 dark:bg-slate-900 dark:hover:border-red-700/80'
+                : 'border-slate-200/90 bg-white shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-emerald-300 dark:border-slate-800 dark:bg-slate-900 dark:hover:border-emerald-700'
+          }`}
+        >
+          <div className="flex w-full items-start justify-between gap-2">
+            <p
+              className={`text-xs font-bold uppercase tracking-wider ${
+                alertFilter === 'expired'
+                  ? 'text-red-100'
+                  : 'text-slate-500 dark:text-slate-400'
+              }`}
+            >
+              Expired
+            </p>
+            <div
+              className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl transition sm:h-11 sm:w-11 ${
+                alertFilter === 'expired'
+                  ? 'bg-white/20 text-white'
+                  : counts.expired > 0
+                    ? 'bg-red-50 text-red-600 group-hover:bg-red-100 dark:bg-red-950/70 dark:text-red-400'
+                    : 'bg-emerald-50 text-emerald-600 dark:bg-emerald-950/70 dark:text-emerald-400'
+              }`}
+            >
+              {counts.expired > 0 ? (
+                <ShieldAlert className="h-5 w-5" />
+              ) : (
+                <CheckCircle2 className="h-5 w-5" />
+              )}
+            </div>
+          </div>
+          <p
+            className={`mt-2.5 text-3xl font-extrabold tracking-tight tabular-nums ${
+              alertFilter === 'expired'
+                ? 'text-white'
+                : counts.expired > 0
+                  ? 'text-red-600 dark:text-red-400'
+                  : 'text-emerald-600 dark:text-emerald-400'
+            }`}
+          >
+            {counts.expired}
+          </p>
+          <div className="mt-2 flex w-full items-center justify-between gap-2">
+            <span
+              className={`truncate text-xs font-medium ${
+                alertFilter === 'expired'
+                  ? 'text-red-50'
+                  : 'text-slate-500 dark:text-slate-400'
+              }`}
+            >
+              {counts.expired > 0 ? 'Blocked from sale' : 'None expired'}
+            </span>
+            {alertFilter === 'expired' && (
+              <span className="shrink-0 rounded-full bg-white/20 px-2 py-0.5 text-[10px] font-bold text-white">
+                Active
+              </span>
+            )}
+          </div>
+        </button>
+      </div>
+
+      {/* Modern Toolbar: Search + Category + View Switcher */}
+      <div className="rounded-3xl border border-slate-200 bg-white p-3 shadow-xs dark:border-slate-800 dark:bg-slate-900 sm:p-4">
+        <div className="flex flex-col gap-3 md:flex-row md:items-center">
+          <div className="relative flex-1">
+            <Search className="pointer-events-none absolute left-4 top-1/2 h-5 w-5 -translate-y-1/2 text-teal-700 dark:text-teal-400" />
+            <input
+              type="search"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search name, generic name, brand, or batch..."
+              className="h-12 w-full rounded-2xl border border-slate-200 bg-slate-50 pl-12 pr-11 text-sm font-medium text-slate-900 outline-none transition focus:border-teal-600 focus:bg-white focus:ring-2 focus:ring-teal-200 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:focus:border-teal-500 dark:focus:bg-slate-800 dark:focus:ring-teal-950"
+            />
+            {search && (
+              <button
+                type="button"
+                onClick={() => setSearch('')}
+                className="absolute right-1.5 top-1/2 flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-xl text-slate-400 hover:bg-slate-200/70 hover:text-slate-700 dark:hover:bg-slate-700 dark:hover:text-slate-200"
+                aria-label="Clear search"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2.5">
+            <select
+              value={categoryFilter}
+              onChange={(e) => setCategoryFilter(e.target.value)}
+              aria-label="Filter by category"
+              className="h-12 flex-1 rounded-2xl border border-slate-200 bg-slate-50 px-3.5 text-sm font-bold text-slate-800 outline-none transition focus:border-teal-600 focus:bg-white focus:ring-2 focus:ring-teal-200 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:focus:border-teal-500 dark:focus:ring-teal-950 md:w-48 md:flex-none"
+            >
+              <option value="All">All Categories</option>
+              {MEDICINE_CATEGORIES.map((cat) => (
+                <option key={cat} value={cat}>
+                  {cat}
+                </option>
+              ))}
+            </select>
+
+            {/* Desktop Grid / Table Toggle */}
+            <div
+              role="group"
+              aria-label="View mode"
+              className="hidden items-center gap-1 rounded-2xl bg-slate-100 p-1 ring-1 ring-slate-200/80 dark:bg-slate-800 dark:ring-slate-700 md:flex"
+            >
+              <button
+                type="button"
+                onClick={() => setViewMode('grid')}
+                aria-pressed={viewMode === 'grid'}
+                title="Card view"
+                className={`flex h-10 w-10 items-center justify-center rounded-xl transition ${
+                  viewMode === 'grid'
+                    ? 'bg-white text-teal-700 shadow-xs dark:bg-slate-900 dark:text-teal-300'
+                    : 'text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200'
+                }`}
+              >
+                <LayoutGrid className="h-4.5 w-4.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewMode('table')}
+                aria-pressed={viewMode === 'table'}
+                title="Table view"
+                className={`flex h-10 w-10 items-center justify-center rounded-xl transition ${
+                  viewMode === 'table'
+                    ? 'bg-white text-teal-700 shadow-xs dark:bg-slate-900 dark:text-teal-300'
+                    : 'text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200'
+                }`}
+              >
+                <List className="h-4.5 w-4.5" />
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {/* Active Result Bar */}
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-2.5 text-xs font-semibold text-slate-500 dark:border-slate-800 dark:text-slate-400">
+          <span>
+            Showing{' '}
+            <span className="font-extrabold text-slate-800 dark:text-slate-200">
+              {filtered.length}
+            </span>{' '}
+            of {medicines.length}{' '}
+            {medicines.length === 1 ? 'medicine' : 'medicines'}
+          </span>
+          {hasActiveFilters && (
+            <button
+              type="button"
+              onClick={clearAllFilters}
+              className="inline-flex items-center gap-1 rounded-lg px-2 py-1 font-bold text-teal-700 transition hover:bg-teal-50 dark:text-teal-300 dark:hover:bg-teal-950/60"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              Clear filters
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Grouped Reorder Banner when viewing Low Stock */}
+      {alertFilter === 'low-stock' &&
+        (lowStockBySupplier.groups.length > 0 || lowStockBySupplier.unassigned.length > 0) && (
+          <section className="rounded-3xl border border-emerald-200 bg-emerald-50/70 p-4 dark:border-emerald-800/70 dark:bg-emerald-950/35 sm:p-5">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5">
+                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-emerald-600 text-white shadow-xs">
+                  <MessageCircle className="h-5 w-5" />
+                </div>
+                <div>
+                  <h2 className="text-sm font-extrabold text-emerald-950 dark:text-emerald-200 sm:text-base">
+                    Quick Reorder on WhatsApp
+                  </h2>
+                  <p className="text-xs font-medium text-emerald-800/90 dark:text-emerald-300/90">
+                    Low and out-of-stock medicines grouped by supplier
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap gap-2">
+              {lowStockBySupplier.groups.map(({ supplier, items }) => (
+                <button
+                  key={supplier.id}
+                  type="button"
+                  onClick={() => {
+                    const msg = buildSupplierRestockWhatsAppText(
+                      supplier,
+                      profile,
+                      items
+                    );
+                    const url = buildWhatsAppUrl(msg, supplier.phone);
+                    window.open(url, '_blank', 'noopener,noreferrer');
+                  }}
+                  className="inline-flex min-h-11 items-center gap-2 rounded-2xl bg-emerald-600 px-4 py-2 text-xs font-extrabold text-white shadow-xs transition hover:bg-emerald-700 active:scale-[0.98] sm:text-sm"
+                >
+                  <MessageCircle className="h-4 w-4 shrink-0" />
+                  <span>
+                    {supplier.name} ({items.length})
+                  </span>
+                </button>
+              ))}
+              {lowStockBySupplier.unassigned.length > 0 && (
+                <span className="inline-flex min-h-11 items-center rounded-2xl border border-amber-200 bg-white px-3.5 text-xs font-bold text-amber-800 dark:border-amber-800/70 dark:bg-slate-900 dark:text-amber-300">
+                  {lowStockBySupplier.unassigned.length}{' '}
+                  {lowStockBySupplier.unassigned.length === 1 ? 'item has' : 'items have'} no supplier assigned
+                </span>
+              )}
+            </div>
+          </section>
+        )}
+
+      {/* Empty State */}
+      {filtered.length === 0 ? (
+        <div className="flex flex-col items-center justify-center rounded-3xl border border-dashed border-slate-300 bg-white px-6 py-16 text-center dark:border-slate-700 dark:bg-slate-900">
+          <div className="mb-3 flex h-14 w-14 items-center justify-center rounded-2xl bg-teal-50 text-teal-600 dark:bg-teal-950/70 dark:text-teal-300">
+            <Pill className="h-7 w-7" />
+          </div>
+          <p className="text-lg font-extrabold text-slate-800 dark:text-slate-100">
+            No medicines found
+          </p>
+          <p className="mt-1 max-w-sm text-sm text-slate-500 dark:text-slate-400">
+            {hasActiveFilters
+              ? 'No medicines match your current search or filters.'
+              : 'Add your first medicine to start selling and tracking expiry dates.'}
+          </p>
+          <div className="mt-5 flex flex-wrap justify-center gap-2.5">
+            {hasActiveFilters && (
+              <button
+                type="button"
+                onClick={clearAllFilters}
+                className="inline-flex min-h-12 items-center gap-2 rounded-2xl border border-slate-300 bg-white px-5 text-sm font-bold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+              >
+                <RotateCcw className="h-4 w-4" />
+                Clear filters
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={openAddModal}
+              className="inline-flex min-h-12 items-center gap-2 rounded-2xl bg-teal-700 px-5 text-sm font-extrabold text-white shadow-sm hover:bg-teal-800 dark:bg-teal-600 dark:hover:bg-teal-500"
+            >
+              <Plus className="h-4 w-4" />
+              Add Medicine
+            </button>
+          </div>
+        </div>
+      ) : (
+        <>
+          {/* Modern Desktop Table View */}
+          {viewMode === 'table' && (
+            <div className="hidden overflow-hidden rounded-3xl border border-slate-200 bg-white shadow-sm dark:border-slate-800 dark:bg-slate-900 md:block">
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-sm">
+                  <thead className="border-b border-slate-200 bg-slate-50/90 text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:border-slate-800 dark:bg-slate-800/70 dark:text-slate-400">
+                    <tr>
+                      <th className="px-5 py-3.5">Medicine</th>
+                      <th className="px-4 py-3.5">Category</th>
+                      <th className="px-4 py-3.5">Price</th>
+                      <th className="px-4 py-3.5">Stock</th>
+                      <th className="px-4 py-3.5">Batch &amp; Expiry</th>
+                      <th className="px-4 py-3.5">Status</th>
+                      <th className="px-5 py-3.5 text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {filtered.map((med) => {
+                      const expiryStatus = getExpiryStatus(med.expiry_date);
+                      const low = isLowStock(med.stock_quantity);
+                      const bulkConfig = getBreakBulkConfig(med.id);
+                      return (
+                        <tr
+                          key={med.id}
+                          className={`transition hover:bg-slate-50/90 dark:hover:bg-slate-800/50 ${
+                            expiryStatus === 'expired'
+                              ? 'bg-red-50/35 dark:bg-red-950/20'
+                              : ''
+                          }`}
+                        >
+                          <td className="px-5 py-4">
+                            <p className="font-extrabold text-slate-900 dark:text-slate-100">
+                              {med.name}
+                              {med.strength ? (
+                                <span className="ml-1 font-semibold text-slate-500 dark:text-slate-400">
+                                  {med.strength}
+                                </span>
+                              ) : null}
+                            </p>
+                            <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                              {med.generic_name}
+                              {med.brand ? ` • ${med.brand}` : ''}
+                            </p>
+                          </td>
+                          <td className="px-4 py-4">
+                            <span className="inline-block rounded-lg bg-slate-100 px-2.5 py-1 text-xs font-bold text-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                              {med.category}
+                            </span>
+                          </td>
+                          <td className="px-4 py-4">
+                            <p className="font-extrabold text-teal-700 tabular-nums dark:text-teal-300">
+                              {formatGHS(med.selling_price)}
+                            </p>
+                            <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                              {bulkConfig
+                                ? `Strip ${formatShortGHS(bulkConfig.stripPrice)} • Pack ${formatShortGHS(bulkConfig.packPrice)}`
+                                : `Cost ${formatGHS(med.cost_price)}`}
+                            </p>
+                          </td>
+                          <td className="px-4 py-4">
+                            <p
+                              className={`font-extrabold tabular-nums ${
+                                low
+                                  ? 'text-red-600 dark:text-red-400'
+                                  : 'text-slate-900 dark:text-slate-100'
+                              }`}
+                            >
+                              {formatStockDisplay(med, bulkConfig)}
+                            </p>
+                          </td>
+                          <td className="px-4 py-4">
+                            <p className="text-xs font-bold text-slate-800 dark:text-slate-200">
+                              {med.batch_number}
+                            </p>
+                            <p
+                              className={`text-xs font-semibold ${
+                                expiryStatus === 'expired'
+                                  ? 'text-red-600 dark:text-red-400'
+                                  : expiryStatus === 'expiring'
+                                    ? 'text-orange-600 dark:text-orange-400'
+                                    : 'text-slate-500 dark:text-slate-400'
+                              }`}
+                            >
+                              Exp: {formatDate(med.expiry_date)}
+                            </p>
+                          </td>
+                          <td className="px-4 py-4">
+                            <MedicineBadges medicine={med} compact />
+                          </td>
+                          <td className="px-5 py-4">
+                            <div className="flex items-center justify-end gap-1.5">
+                              {expiryStatus === 'expired' ? (
+                                <button
+                                  type="button"
+                                  onClick={() => onSellMedicine(med)}
+                                  className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-red-300 bg-red-50 px-3 text-xs font-extrabold text-red-700 transition hover:bg-red-100 dark:border-red-800/80 dark:bg-red-950/60 dark:text-red-300"
+                                  title="Expired — cannot sell"
+                                >
+                                  <ShieldAlert className="h-3.5 w-3.5" />
+                                  Blocked
+                                </button>
+                              ) : med.stock_quantity <= 0 ? (
+                                <button
+                                  type="button"
+                                  onClick={() => openRestockModal(med)}
+                                  className="inline-flex h-10 items-center gap-1.5 rounded-xl bg-teal-700 px-3.5 text-xs font-extrabold text-white shadow-xs transition hover:bg-teal-800 active:scale-[0.98] dark:bg-teal-600 dark:hover:bg-teal-500"
+                                >
+                                  <PackagePlus className="h-3.5 w-3.5" />
+                                  Restock
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => onSellMedicine(med)}
+                                  className="inline-flex h-10 items-center gap-1.5 rounded-xl bg-teal-700 px-3.5 text-xs font-extrabold text-white shadow-xs transition hover:bg-teal-800 active:scale-[0.98] dark:bg-teal-600 dark:hover:bg-teal-500"
+                                >
+                                  <ShoppingCart className="h-3.5 w-3.5" />
+                                  Sell
+                                </button>
+                              )}
+                              {low && expiryStatus !== 'expired' && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleWhatsAppReorderItem(med)}
+                                  className="flex h-10 w-10 items-center justify-center rounded-xl border border-emerald-200 bg-emerald-50 text-emerald-700 transition hover:bg-emerald-100 dark:border-emerald-800/70 dark:bg-emerald-950/60 dark:text-emerald-300"
+                                  aria-label={`Order ${med.name} on WhatsApp`}
+                                  title="WhatsApp supplier to restock"
+                                >
+                                  <MessageCircle className="h-4 w-4" />
+                                </button>
+                              )}
+                              {low && med.stock_quantity > 0 && expiryStatus !== 'expired' && (
+                                <button
+                                  type="button"
+                                  onClick={() => openRestockModal(med)}
+                                  className="flex h-10 w-10 items-center justify-center rounded-xl border border-teal-200 bg-teal-50 text-teal-700 transition hover:bg-teal-100 dark:border-teal-800/70 dark:bg-teal-950/60 dark:text-teal-300"
+                                  aria-label={`Quick restock ${med.name}`}
+                                  title="Quick restock"
+                                >
+                                  <PackagePlus className="h-4 w-4" />
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  openAdjustModal(
+                                    med,
+                                    expiryStatus === 'expired' ? 'expired' : 'manual_adjustment'
+                                  )
+                                }
+                                className="flex h-10 w-10 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-700 transition hover:border-teal-400 hover:bg-teal-50 hover:text-teal-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:border-teal-500 dark:hover:bg-teal-950/60"
+                                aria-label={`Adjust stock for ${med.name}`}
+                                title="Adjust stock (damage, expiry, return)"
+                              >
+                                <SlidersHorizontal className="h-4 w-4" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => openEditModal(med)}
+                                className="flex h-10 w-10 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-700 transition hover:border-teal-400 hover:bg-teal-50 hover:text-teal-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:border-teal-500 dark:hover:bg-teal-950/60"
+                                aria-label={`Edit ${med.name}`}
+                                title="Edit"
+                              >
+                                <Pencil className="h-4 w-4" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setDeleteError('');
+                                  setDeletingMed(med);
+                                }}
+                                className="flex h-10 w-10 items-center justify-center rounded-xl border border-red-200 bg-red-50 text-red-600 transition hover:bg-red-100 dark:border-red-800/70 dark:bg-red-950/50 dark:text-red-400 dark:hover:bg-red-950/80"
+                                aria-label={`Delete ${med.name}`}
+                                title="Delete"
+                              >
+                                <Trash2 className="h-4 w-4" />
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {/* Modern Card Grid (Always shown on mobile, or on desktop in Grid mode) */}
+          <div
+            className={`grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3 ${
+              viewMode === 'table' ? 'md:hidden' : ''
+            }`}
+          >
+            {filtered.map((med) => {
+              const expiryStatus = getExpiryStatus(med.expiry_date);
+              const low = isLowStock(med.stock_quantity);
+              const bulkConfig = getBreakBulkConfig(med.id);
+              const stripeColor =
+                expiryStatus === 'expired'
+                  ? 'bg-red-600'
+                  : expiryStatus === 'expiring'
+                    ? 'bg-orange-500'
+                    : low
+                      ? 'bg-red-400'
+                      : 'bg-teal-500';
+              const stockPct = Math.min(
+                100,
+                Math.max(
+                  med.stock_quantity > 0 ? 8 : 0,
+                  Math.round(
+                    (med.stock_quantity / (bulkConfig ? bulkConfig.tabletsInPack * 2 : 30)) * 100
+                  )
+                )
+              );
+
+              return (
+                <article
+                  key={med.id}
+                  className={`group relative flex flex-col overflow-hidden rounded-3xl border bg-white shadow-sm transition hover:-translate-y-0.5 hover:shadow-md dark:bg-slate-900 ${
+                    expiryStatus === 'expired'
+                      ? 'border-red-300 dark:border-red-800/80'
+                      : expiryStatus === 'expiring'
+                        ? 'border-orange-200 dark:border-orange-800/70'
+                        : 'border-slate-200 dark:border-slate-800'
+                  }`}
+                >
+                  {/* Clean status accent bar */}
+                  <div className={`h-1.5 w-full ${stripeColor}`} />
+
+                  <div className="flex flex-1 flex-col p-5">
+                    {/* Title & Price */}
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="min-w-0">
+                        <span className="inline-block rounded-lg bg-slate-100 px-2 py-0.5 text-[11px] font-bold text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                          {med.category}
+                        </span>
+                        <h3 className="mt-1.5 text-lg font-extrabold leading-snug text-slate-900 dark:text-slate-100">
+                          {med.name}
+                          {med.strength ? (
+                            <span className="ml-1 text-base font-semibold text-slate-500 dark:text-slate-400">
+                              {med.strength}
+                            </span>
+                          ) : null}
+                        </h3>
+                        <p className="truncate text-sm font-medium text-slate-500 dark:text-slate-400">
+                          {med.generic_name}
+                          {med.brand ? ` • ${med.brand}` : ''}
+                        </p>
+                      </div>
+
+                      <div className="shrink-0 text-right">
+                        <p className="text-xl font-extrabold tracking-tight text-teal-700 tabular-nums dark:text-teal-300">
+                          {formatGHS(med.selling_price)}
+                        </p>
+                        <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                          {bulkConfig
+                            ? 'per tablet'
+                            : `Cost ${formatGHS(med.cost_price)}`}
+                        </p>
+                      </div>
+                    </div>
+
+                    {/* Status Badges */}
+                    {(expiryStatus !== 'ok' || low || med.requires_prescription) && (
+                      <div className="mt-3">
+                        <MedicineBadges medicine={med} compact />
+                      </div>
+                    )}
+
+                    {/* Break Bulk Breakdown Pill */}
+                    {bulkConfig && (
+                      <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-2xl bg-teal-50/90 px-3.5 py-2 text-xs font-bold text-teal-800 ring-1 ring-teal-100 dark:bg-teal-950/60 dark:text-teal-300 dark:ring-teal-800/70">
+                        <span>
+                          Strip ({formatTabletsPerStrip(bulkConfig.tabletsPerStrip)}):{' '}
+                          {formatShortGHS(bulkConfig.stripPrice)}
+                        </span>
+                        <span className="text-teal-400 dark:text-teal-600">•</span>
+                        <span>
+                          Pack ({bulkConfig.tabletsInPack}):{' '}
+                          {formatShortGHS(bulkConfig.packPrice)}
+                        </span>
+                      </div>
+                    )}
+
+                    {/* Stock Health Bar */}
+                    <div className="mt-4">
+                      <div className="flex items-center justify-between text-xs">
+                        <span className="font-bold text-slate-500 dark:text-slate-400">
+                          Stock
+                        </span>
+                        <span
+                          className={`font-extrabold tabular-nums ${
+                            low
+                              ? 'text-red-600 dark:text-red-400'
+                              : 'text-slate-900 dark:text-slate-100'
+                          }`}
+                        >
+                          {formatStockDisplay(med, bulkConfig)}
+                        </span>
+                      </div>
+                      <div className="mt-1.5 h-2 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
+                        <div
+                          className={`h-full rounded-full transition-all duration-500 ${
+                            low ? 'bg-red-500' : 'bg-teal-600 dark:bg-teal-400'
+                          }`}
+                          style={{ width: `${stockPct}%` }}
+                        />
+                      </div>
+                    </div>
+
+                    {/* Batch, Expiry, Supplier Metadata */}
+                    <div className="mt-3.5 space-y-1.5 rounded-2xl bg-slate-50/90 p-3 text-xs dark:bg-slate-800/60">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-medium text-slate-500 dark:text-slate-400">
+                          Batch
+                        </span>
+                        <span className="font-mono font-bold text-slate-800 dark:text-slate-200">
+                          {med.batch_number}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="inline-flex items-center gap-1 font-medium text-slate-500 dark:text-slate-400">
+                          <Calendar className="h-3.5 w-3.5" />
+                          Expiry
+                        </span>
+                        <span
+                          className={`font-bold ${
+                            expiryStatus === 'expired'
+                              ? 'text-red-600 dark:text-red-400'
+                              : expiryStatus === 'expiring'
+                                ? 'text-orange-600 dark:text-orange-400'
+                                : 'text-slate-800 dark:text-slate-200'
+                          }`}
+                        >
+                          {formatDate(med.expiry_date)}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="inline-flex items-center gap-1 font-medium text-slate-500 dark:text-slate-400">
+                          <Truck className="h-3.5 w-3.5" />
+                          Supplier
+                        </span>
+                        <span className="truncate font-bold text-slate-800 dark:text-slate-200">
+                          {med.supplier_name || '—'}
+                        </span>
+                      </div>
+                    </div>
+
+                    {/* Bottom Actions */}
+                    <div className="mt-auto space-y-2 pt-4">
+                      {expiryStatus === 'expired' ? (
+                        <button
+                          type="button"
+                          onClick={() => onSellMedicine(med)}
+                          className="flex min-h-12 w-full items-center justify-center gap-2 rounded-2xl border border-red-300 bg-red-50 px-4 text-sm font-extrabold text-red-700 transition hover:bg-red-100 dark:border-red-800/80 dark:bg-red-950/60 dark:text-red-300"
+                        >
+                          <ShieldAlert className="h-4 w-4" />
+                          Expired — Cannot Sell
+                        </button>
+                      ) : med.stock_quantity <= 0 ? (
+                        <div className="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_auto]">
+                          <button
+                            type="button"
+                            onClick={() => openRestockModal(med)}
+                            className="flex min-h-12 w-full items-center justify-center gap-2 rounded-2xl bg-teal-700 px-4 text-sm font-extrabold text-white shadow-sm shadow-teal-700/20 transition hover:bg-teal-800 active:scale-[0.98] dark:bg-teal-600 dark:hover:bg-teal-500"
+                          >
+                            <PackagePlus className="h-4 w-4" />
+                            Restock Now
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleWhatsAppReorderItem(med)}
+                            className="flex min-h-12 items-center justify-center gap-1.5 rounded-2xl bg-emerald-600 px-4 text-sm font-extrabold text-white shadow-sm transition hover:bg-emerald-700 active:scale-[0.98]"
+                            title={
+                              med.supplier_name
+                                ? `Order from ${med.supplier_name} on WhatsApp`
+                                : 'Order on WhatsApp'
+                            }
+                          >
+                            <MessageCircle className="h-4 w-4" />
+                            <span className="sm:hidden">Order on WhatsApp</span>
+                          </button>
+                        </div>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => onSellMedicine(med)}
+                            className="flex min-h-12 w-full items-center justify-center gap-2 rounded-2xl bg-teal-700 px-4 text-sm font-extrabold text-white shadow-sm shadow-teal-700/20 transition hover:bg-teal-800 active:scale-[0.98] dark:bg-teal-600 dark:hover:bg-teal-500"
+                          >
+                            <ShoppingCart className="h-4 w-4" />
+                            Sell Medicine
+                          </button>
+                          {low && (
+                            <div className="grid grid-cols-2 gap-2">
+                              <button
+                                type="button"
+                                onClick={() => openRestockModal(med)}
+                                className="flex min-h-10 items-center justify-center gap-1.5 rounded-xl border border-teal-200 bg-teal-50 px-3 text-xs font-extrabold text-teal-800 transition hover:bg-teal-100 dark:border-teal-800/70 dark:bg-teal-950/60 dark:text-teal-300"
+                              >
+                                <PackagePlus className="h-3.5 w-3.5" />
+                                + Restock
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleWhatsAppReorderItem(med)}
+                                className="flex min-h-10 items-center justify-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50 px-3 text-xs font-extrabold text-emerald-800 transition hover:bg-emerald-100 dark:border-emerald-800/70 dark:bg-emerald-950/60 dark:text-emerald-300"
+                                title={
+                                  med.supplier_name
+                                    ? `Order from ${med.supplier_name} on WhatsApp`
+                                    : 'Order on WhatsApp'
+                                }
+                              >
+                                <MessageCircle className="h-3.5 w-3.5" />
+                                WhatsApp
+                              </button>
+                            </div>
+                          )}
+                        </>
+                      )}
+
+                      <div className="grid grid-cols-3 gap-2">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            openAdjustModal(
+                              med,
+                              expiryStatus === 'expired' ? 'expired' : 'manual_adjustment'
+                            )
+                          }
+                          className="flex min-h-11 items-center justify-center gap-1.5 rounded-2xl border border-slate-200 bg-white px-2.5 text-xs font-bold text-slate-800 transition hover:border-teal-400 hover:bg-teal-50 hover:text-teal-800 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:border-teal-500 dark:hover:bg-teal-950/50 dark:hover:text-teal-300 sm:text-sm"
+                          title="Adjust stock (damage, expiry, return)"
+                        >
+                          <SlidersHorizontal className="h-4 w-4" />
+                          Adjust
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => openEditModal(med)}
+                          className="flex min-h-11 items-center justify-center gap-1.5 rounded-2xl border border-slate-200 bg-white px-2.5 text-xs font-bold text-slate-800 transition hover:border-teal-400 hover:bg-teal-50 hover:text-teal-800 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:border-teal-500 dark:hover:bg-teal-950/50 dark:hover:text-teal-300 sm:text-sm"
+                        >
+                          <Pencil className="h-4 w-4" />
+                          Edit
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setDeleteError('');
+                            setDeletingMed(med);
+                          }}
+                          className="flex min-h-11 items-center justify-center gap-1.5 rounded-2xl border border-red-200/80 bg-red-50 px-2.5 text-xs font-bold text-red-700 transition hover:bg-red-100 dark:border-red-800/70 dark:bg-red-950/50 dark:text-red-300 dark:hover:bg-red-950/80 sm:text-sm"
+                        >
+                          <Trash2 className="h-4 w-4" />
+                          Delete
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        </>
+      )}
+
+        </>
+      )}
+
+      {/* ADD / EDIT MEDICINE MODAL */}
+      {formOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-3 backdrop-blur-xs sm:p-6"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="flex max-h-[92vh] w-full max-w-2xl flex-col overflow-hidden rounded-3xl bg-white shadow-2xl dark:border dark:border-slate-700 dark:bg-slate-900">
+            <div className="flex items-center justify-between bg-teal-700 px-5 py-4 text-white dark:bg-teal-800">
+              <h2 className="text-xl font-extrabold">
+                {editingMed ? 'Edit Medicine' : 'Add New Medicine'}
+              </h2>
+              <button
+                type="button"
+                onClick={() => setFormOpen(false)}
+                className="flex h-11 w-11 items-center justify-center rounded-xl bg-white/15 hover:bg-white/25"
+                aria-label="Close form"
+              >
+                <X className="h-6 w-6" />
+              </button>
+            </div>
+
+            <form
+              onSubmit={handleSave}
+              className="flex-1 space-y-4 overflow-y-auto p-5 sm:p-6"
+            >
+              {formError && (
+                <div className="flex items-start gap-2 rounded-2xl border border-red-200 bg-red-50 px-4 py-3 text-sm font-bold text-red-700 dark:border-red-800/70 dark:bg-red-950/60 dark:text-red-300">
+                  <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0" />
+                  <span>{formError}</span>
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-sm font-bold text-slate-700 dark:text-slate-300">
+                    Medicine Name *
+                  </label>
+                  <input
+                    type="text"
+                    value={form.name}
+                    onChange={(e) => setForm({ ...form, name: e.target.value })}
+                    placeholder="e.g. Panadol Extra"
+                    className="h-12 w-full rounded-xl border border-slate-300 bg-slate-50 px-3.5 text-base text-slate-900 outline-none focus:border-teal-600 focus:bg-white focus:ring-2 focus:ring-teal-200 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:focus:border-teal-500 dark:focus:bg-slate-800 dark:focus:ring-teal-900"
+                    required
+                  />
+                </div>
+
+                <div>
+                  <label className="mb-1 block text-sm font-bold text-slate-700 dark:text-slate-300">
+                    Generic Name *
+                  </label>
+                  <input
+                    type="text"
+                    value={form.generic_name}
+                    onChange={(e) =>
+                      setForm({ ...form, generic_name: e.target.value })
+                    }
+                    placeholder="e.g. Paracetamol + Caffeine"
+                    className="h-12 w-full rounded-xl border border-slate-300 bg-slate-50 px-3.5 text-base text-slate-900 outline-none focus:border-teal-600 focus:bg-white focus:ring-2 focus:ring-teal-200 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:focus:border-teal-500 dark:focus:bg-slate-800 dark:focus:ring-teal-900"
+                    required
+                  />
+                </div>
+
+                <div>
+                  <label className="mb-1 block text-sm font-bold text-slate-700 dark:text-slate-300">
+                    Brand
+                  </label>
+                  <input
+                    type="text"
+                    value={form.brand}
+                    onChange={(e) => setForm({ ...form, brand: e.target.value })}
+                    placeholder="e.g. GSK"
+                    className="h-12 w-full rounded-xl border border-slate-300 bg-slate-50 px-3.5 text-base text-slate-900 outline-none focus:border-teal-600 focus:bg-white focus:ring-2 focus:ring-teal-200 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:focus:border-teal-500 dark:focus:bg-slate-800 dark:focus:ring-teal-900"
+                  />
+                </div>
+
+                <div>
+                  <label className="mb-1 block text-sm font-bold text-slate-700 dark:text-slate-300">
+                    Category *
+                  </label>
+                  <select
+                    value={form.category}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        category: e.target.value as MedicineCategory,
+                      })
+                    }
+                    className="h-12 w-full rounded-xl border border-slate-300 bg-slate-50 px-3.5 text-base font-medium text-slate-900 outline-none focus:border-teal-600 focus:bg-white focus:ring-2 focus:ring-teal-200 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:focus:border-teal-500 dark:focus:bg-slate-800 dark:focus:ring-teal-900"
+                  >
+                    {MEDICINE_CATEGORIES.map((cat) => (
+                      <option key={cat} value={cat}>
+                        {cat}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="mb-1 block text-sm font-bold text-slate-700 dark:text-slate-300">
+                    Strength
+                  </label>
+                  <input
+                    type="text"
+                    value={form.strength}
+                    onChange={(e) => setForm({ ...form, strength: e.target.value })}
+                    placeholder="e.g. 500mg, 100ml"
+                    className="h-12 w-full rounded-xl border border-slate-300 bg-slate-50 px-3.5 text-base text-slate-900 outline-none focus:border-teal-600 focus:bg-white focus:ring-2 focus:ring-teal-200 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:focus:border-teal-500 dark:focus:bg-slate-800 dark:focus:ring-teal-900"
+                  />
+                </div>
+
+                <div className="sm:col-span-2">
+                  <p className="mb-1.5 text-sm font-bold text-slate-700 dark:text-slate-300">
+                    Sell by Tablet/Strip?
+                  </p>
+                  <div className="grid grid-cols-2 gap-3">
+                    <button
+                      type="button"
+                      onClick={() => handleToggleBulk(false)}
+                      className={`min-h-13 rounded-2xl border-2 text-base font-extrabold transition ${
+                        !form.sell_by_tablet_strip
+                          ? 'border-teal-700 bg-teal-700 text-white dark:border-teal-500 dark:bg-teal-600'
+                          : 'border-slate-200 bg-slate-50 text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300'
+                      }`}
+                    >
+                      No
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleToggleBulk(true)}
+                      className={`min-h-13 rounded-2xl border-2 text-base font-extrabold transition ${
+                        form.sell_by_tablet_strip
+                          ? 'border-teal-700 bg-teal-700 text-white dark:border-teal-500 dark:bg-teal-600'
+                          : 'border-slate-200 bg-slate-50 text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300'
+                      }`}
+                    >
+                      Yes
+                    </button>
+                  </div>
+                </div>
+
+                {form.sell_by_tablet_strip ? (
+                  <div className="space-y-4 rounded-2xl border-2 border-teal-200 bg-teal-50/50 p-4 dark:border-teal-800/70 dark:bg-teal-950/35 sm:col-span-2">
+                    <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                      <div>
+                        <label className="mb-1 block text-sm font-bold text-slate-800 dark:text-slate-200">
+                          Pack Price (GH¢) *
+                        </label>
+                        <input
+                          type="number"
+                          min="0.01"
+                          step="0.01"
+                          value={form.pack_price}
+                          onChange={(e) =>
+                            setForm({ ...form, pack_price: e.target.value })
+                          }
+                          placeholder="e.g. 80"
+                          className="h-12 w-full rounded-xl border border-slate-300 bg-white px-3.5 text-base text-slate-900 outline-none focus:border-teal-600 focus:ring-2 focus:ring-teal-200 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:focus:border-teal-500 dark:focus:ring-teal-900"
+                          required
+                        />
+                      </div>
+
+                      <div>
+                        <label className="mb-1 block text-sm font-bold text-slate-800 dark:text-slate-200">
+                          Tablets in 1 Pack *
+                        </label>
+                        <input
+                          type="number"
+                          min="1"
+                          step="1"
+                          value={form.tablets_in_pack}
+                          onChange={(e) =>
+                            setForm({ ...form, tablets_in_pack: e.target.value })
+                          }
+                          placeholder="e.g. 100"
+                          className="h-12 w-full rounded-xl border border-slate-300 bg-white px-3.5 text-base text-slate-900 outline-none focus:border-teal-600 focus:ring-2 focus:ring-teal-200 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:focus:border-teal-500 dark:focus:ring-teal-900"
+                          required
+                        />
+                      </div>
+
+                      <div>
+                        <label className="mb-1 block text-sm font-bold text-slate-800 dark:text-slate-200">
+                          Strips in 1 Pack *
+                        </label>
+                        <input
+                          type="number"
+                          min="1"
+                          step="1"
+                          value={form.strips_in_pack}
+                          onChange={(e) =>
+                            setForm({ ...form, strips_in_pack: e.target.value })
+                          }
+                          placeholder="e.g. 10"
+                          className="h-12 w-full rounded-xl border border-slate-300 bg-white px-3.5 text-base text-slate-900 outline-none focus:border-teal-600 focus:ring-2 focus:ring-teal-200 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:focus:border-teal-500 dark:focus:ring-teal-900"
+                          required
+                        />
+                      </div>
+
+                      <div>
+                        <label className="mb-1 block text-sm font-bold text-slate-800 dark:text-slate-200">
+                          Stock - How many packs do you have? *
+                        </label>
+                        <input
+                          type="number"
+                          min="0"
+                          step="1"
+                          value={form.packs_in_stock}
+                          onChange={(e) =>
+                            setForm({ ...form, packs_in_stock: e.target.value })
+                          }
+                          placeholder="e.g. 5"
+                          className="h-12 w-full rounded-xl border border-slate-300 bg-white px-3.5 text-base text-slate-900 outline-none focus:border-teal-600 focus:ring-2 focus:ring-teal-200 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:focus:border-teal-500 dark:focus:ring-teal-900"
+                          required
+                        />
+                      </div>
+                    </div>
+
+                    {bulkCalc.hasValidPack && (
+                      <div className="space-y-2 rounded-2xl bg-white p-4 ring-1 ring-teal-200 dark:bg-slate-900 dark:ring-teal-800/80">
+                        <p className="text-base font-extrabold text-slate-900 dark:text-slate-100">
+                          System will sell: 1 Strip (
+                          {formatTabletsPerStrip(bulkCalc.tabletsPerStrip)}{' '}
+                          tablets) ={' '}
+                          <span className="text-teal-700 dark:text-teal-300">
+                            {formatShortGHS(bulkCalc.stripPrice)}
+                          </span>{' '}
+                          | 1 Tablet ={' '}
+                          <span className="text-teal-700 dark:text-teal-300">
+                            {formatShortGHS(bulkCalc.tabletPrice)}
+                          </span>
+                        </p>
+                        {bulkCalc.hasStock && (
+                          <p className="text-sm font-bold text-slate-700 dark:text-slate-300">
+                            Total stock:{' '}
+                            <span className="text-teal-800 dark:text-teal-300">
+                              {bulkCalc.totalTablets.toLocaleString('en-GH')}{' '}
+                              tablets
+                            </span>
+                            {looseTablets > 0 && (
+                              <span className="ml-1.5 text-xs font-semibold text-slate-500 dark:text-slate-400">
+                                (includes {looseTablets} loose)
+                              </span>
+                            )}
+                          </p>
+                        )}
+
+                        <div className="pt-1">
+                          <button
+                            type="button"
+                            onClick={handleToggleCustomPrices}
+                            className="text-sm font-bold text-sky-700 underline underline-offset-2 hover:text-sky-900 dark:text-sky-400 dark:hover:text-sky-300"
+                          >
+                            {showCustomPrices
+                              ? 'Use auto prices'
+                              : 'Change prices'}
+                          </button>
+                        </div>
+
+                        {showCustomPrices && (
+                          <div className="grid grid-cols-1 gap-3 pt-2 sm:grid-cols-2">
+                            <div>
+                              <label className="mb-1 block text-xs font-bold text-slate-700 dark:text-slate-300">
+                                Strip Price (GH¢)
+                              </label>
+                              <input
+                                type="number"
+                                min="0"
+                                step="0.01"
+                                value={form.custom_strip_price}
+                                onChange={(e) =>
+                                  setForm({
+                                    ...form,
+                                    custom_strip_price: e.target.value,
+                                  })
+                                }
+                                className="h-12 w-full rounded-xl border border-slate-300 bg-slate-50 px-3.5 text-base font-bold text-slate-900 outline-none focus:border-teal-600 focus:bg-white focus:ring-2 focus:ring-teal-200 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:focus:border-teal-500 dark:focus:bg-slate-800 dark:focus:ring-teal-900"
+                              />
+                            </div>
+                            <div>
+                              <label className="mb-1 block text-xs font-bold text-slate-700 dark:text-slate-300">
+                                Tablet Price (GH¢)
+                              </label>
+                              <input
+                                type="number"
+                                min="0"
+                                step="0.01"
+                                value={form.custom_tablet_price}
+                                onChange={(e) =>
+                                  setForm({
+                                    ...form,
+                                    custom_tablet_price: e.target.value,
+                                  })
+                                }
+                                className="h-12 w-full rounded-xl border border-slate-300 bg-slate-50 px-3.5 text-base font-bold text-slate-900 outline-none focus:border-teal-600 focus:bg-white focus:ring-2 focus:ring-teal-200 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:focus:border-teal-500 dark:focus:bg-slate-800 dark:focus:ring-teal-900"
+                              />
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <>
+                    <div>
+                      <label className="mb-1 block text-sm font-bold text-slate-700 dark:text-slate-300">
+                        Stock Quantity *
+                      </label>
+                      <input
+                        type="number"
+                        min="0"
+                        step="1"
+                        value={form.stock_quantity}
+                        onChange={(e) =>
+                          setForm({ ...form, stock_quantity: e.target.value })
+                        }
+                        placeholder="e.g. 25"
+                        className="h-12 w-full rounded-xl border border-slate-300 bg-slate-50 px-3.5 text-base text-slate-900 outline-none focus:border-teal-600 focus:bg-white focus:ring-2 focus:ring-teal-200 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:focus:border-teal-500 dark:focus:bg-slate-800 dark:focus:ring-teal-900"
+                        required
+                      />
+                    </div>
+
+                    <div>
+                      <label className="mb-1 block text-sm font-bold text-slate-700 dark:text-slate-300">
+                        Selling Price (GH¢) *
+                      </label>
+                      <input
+                        type="number"
+                        min="0"
+                        step="0.01"
+                        value={form.selling_price}
+                        onChange={(e) =>
+                          setForm({ ...form, selling_price: e.target.value })
+                        }
+                        placeholder="e.g. 15.00"
+                        className="h-12 w-full rounded-xl border border-slate-300 bg-slate-50 px-3.5 text-base text-slate-900 outline-none focus:border-teal-600 focus:bg-white focus:ring-2 focus:ring-teal-200 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:focus:border-teal-500 dark:focus:bg-slate-800 dark:focus:ring-teal-900"
+                        required
+                      />
+                    </div>
+
+                    <div className="sm:col-span-2">
+                      <label className="mb-1 block text-sm font-bold text-slate-700 dark:text-slate-300">
+                        Cost Price (GH¢) *
+                      </label>
+                      <input
+                        type="number"
+                        min="0"
+                        step="0.01"
+                        value={form.cost_price}
+                        onChange={(e) =>
+                          setForm({ ...form, cost_price: e.target.value })
+                        }
+                        placeholder="e.g. 9.50"
+                        className="h-12 w-full rounded-xl border border-slate-300 bg-slate-50 px-3.5 text-base text-slate-900 outline-none focus:border-teal-600 focus:bg-white focus:ring-2 focus:ring-teal-200 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:focus:border-teal-500 dark:focus:bg-slate-800 dark:focus:ring-teal-900"
+                        required
+                      />
+                    </div>
+                  </>
+                )}
+
+                <div>
+                  <label className="mb-1 block text-sm font-bold text-slate-700 dark:text-slate-300">
+                    Batch Number *
+                  </label>
+                  <input
+                    type="text"
+                    value={form.batch_number}
+                    onChange={(e) =>
+                      setForm({ ...form, batch_number: e.target.value })
+                    }
+                    placeholder="e.g. BN-PX401"
+                    className="h-12 w-full rounded-xl border border-slate-300 bg-slate-50 px-3.5 text-base text-slate-900 outline-none focus:border-teal-600 focus:bg-white focus:ring-2 focus:ring-teal-200 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:focus:border-teal-500 dark:focus:bg-slate-800 dark:focus:ring-teal-900"
+                    required
+                  />
+                </div>
+
+                <div>
+                  <label className="mb-1 block text-sm font-bold text-slate-700 dark:text-slate-300">
+                    Expiry Date *
+                  </label>
+                  <input
+                    type="date"
+                    value={form.expiry_date}
+                    onChange={(e) =>
+                      setForm({ ...form, expiry_date: e.target.value })
+                    }
+                    className="h-12 w-full rounded-xl border border-slate-300 bg-slate-50 px-3.5 text-base text-slate-900 outline-none focus:border-teal-600 focus:bg-white focus:ring-2 focus:ring-teal-200 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:focus:border-teal-500 dark:focus:bg-slate-800 dark:focus:ring-teal-900"
+                    required
+                  />
+                </div>
+
+                <div className="sm:col-span-2">
+                  <label className="mb-1 block text-sm font-bold text-slate-700 dark:text-slate-300">
+                    Supplier
+                  </label>
+                  <select
+                    value={form.supplier_id}
+                    onChange={(e) => {
+                      const nextId = e.target.value;
+                      const match = suppliers.find((s) => s.id === nextId);
+                      setForm({
+                        ...form,
+                        supplier_id: nextId,
+                        supplier_name: match ? match.name : '',
+                      });
+                    }}
+                    className="h-12 w-full rounded-xl border border-slate-300 bg-slate-50 px-3.5 text-base text-slate-900 outline-none focus:border-teal-600 focus:bg-white focus:ring-2 focus:ring-teal-200 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:focus:border-teal-500 dark:focus:bg-slate-800 dark:focus:ring-teal-900"
+                  >
+                    <option value="">-- Select Supplier (optional) --</option>
+                    {suppliers.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="sm:col-span-2">
+                  <p className="mb-1.5 text-sm font-bold text-slate-700 dark:text-slate-300">
+                    Requires Prescription?
+                  </p>
+                  <div className="grid grid-cols-2 gap-3">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setForm({ ...form, requires_prescription: false })
+                      }
+                      className={`min-h-13 rounded-2xl border-2 text-base font-extrabold transition ${
+                        !form.requires_prescription
+                          ? 'border-teal-700 bg-teal-700 text-white dark:border-teal-500 dark:bg-teal-600'
+                          : 'border-slate-200 bg-slate-50 text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300'
+                      }`}
+                    >
+                      No (Over the Counter)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setForm({ ...form, requires_prescription: true })
+                      }
+                      className={`min-h-13 rounded-2xl border-2 text-base font-extrabold transition ${
+                        form.requires_prescription
+                          ? 'border-sky-600 bg-sky-600 text-white dark:border-sky-500 dark:bg-sky-600'
+                          : 'border-slate-200 bg-slate-50 text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300'
+                      }`}
+                    >
+                      Yes (Prescription Rx)
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-2.5 pt-2 sm:grid-cols-2">
+                <button
+                  type="button"
+                  onClick={() => setFormOpen(false)}
+                  className="min-h-13 rounded-2xl border border-slate-300 bg-white px-4 text-base font-bold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={saving}
+                  className="flex min-h-13 items-center justify-center gap-2 rounded-2xl bg-teal-700 px-4 text-base font-extrabold text-white shadow-sm hover:bg-teal-800 disabled:opacity-60 dark:bg-teal-600 dark:hover:bg-teal-500"
+                >
+                  {saving && <Loader2 className="h-5 w-5 animate-spin" />}
+                  {editingMed ? 'Save Changes' : 'Add Medicine'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* QUICK RESTOCK MODAL */}
+      {restockMed && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4 backdrop-blur-xs"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="restock-modal-title"
+          onClick={() => {
+            if (!restockSaving) setRestockMed(null);
+          }}
+        >
+          <div
+            className="w-full max-w-md overflow-hidden rounded-3xl bg-white shadow-2xl dark:border dark:border-slate-700 dark:bg-slate-900"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between bg-teal-700 px-5 py-4 text-white dark:bg-teal-800">
+              <div className="flex items-center gap-2.5">
+                <PackagePlus className="h-6 w-6 text-teal-200" />
+                <div>
+                  <h2 id="restock-modal-title" className="text-lg font-extrabold leading-tight">
+                    Quick Restock
+                  </h2>
+                  <p className="text-xs text-teal-100">
+                    {restockMed.name}
+                    {restockMed.strength ? ` ${restockMed.strength}` : ''}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={restockSaving}
+                onClick={() => setRestockMed(null)}
+                className="flex h-10 w-10 items-center justify-center rounded-xl bg-white/15 hover:bg-white/25"
+                aria-label="Close"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleConfirmRestock} className="space-y-4 p-5">
+              {/* Current Stock Summary */}
+              <div className="flex items-center justify-between rounded-2xl bg-slate-50 px-4 py-3 ring-1 ring-slate-200/80 dark:bg-slate-800/70 dark:ring-slate-700">
+                <span className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                  Current Stock
+                </span>
+                <span className="text-base font-extrabold text-slate-900 tabular-nums dark:text-slate-100">
+                  {formatStockDisplay(restockMed, restockBulkConfig)}
+                </span>
+              </div>
+
+              {/* Expiring Batch Safety Warning */}
+              {restockMed.stock_quantity > 0 &&
+                getExpiryStatus(restockMed.expiry_date) !== 'ok' && (
+                  <div className="flex items-start gap-2 rounded-2xl border border-orange-200 bg-orange-50 px-3.5 py-2.5 text-xs font-semibold text-orange-900 dark:border-orange-800/70 dark:bg-orange-950/45 dark:text-orange-200">
+                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-orange-600 dark:text-orange-400" />
+                    <span>
+                      Current stock ({restockMed.stock_quantity}) expires{' '}
+                      <span className="font-extrabold">
+                        {formatDate(restockMed.expiry_date)}
+                      </span>
+                      . Avoid changing the expiry date until that old batch is sold or removed.
+                    </span>
+                  </div>
+                )}
+
+              {restockError && (
+                <div className="rounded-2xl border border-red-200 bg-red-50 px-4 py-2.5 text-sm font-bold text-red-700 dark:border-red-800/70 dark:bg-red-950/60 dark:text-red-300">
+                  {restockError}
+                </div>
+              )}
+
+              <div>
+                <label
+                  htmlFor="restock-qty"
+                  className="mb-1.5 block text-sm font-bold text-slate-700 dark:text-slate-300"
+                >
+                  {restockBulkConfig
+                    ? `How many packs arrived? (${restockBulkConfig.tabletsInPack} tabs/pack)`
+                    : 'How many units arrived?'}
+                </label>
+                <input
+                  id="restock-qty"
+                  type="number"
+                  min="1"
+                  step="1"
+                  value={restockQty}
+                  onChange={(e) => {
+                    setRestockQty(e.target.value);
+                    if (restockError) setRestockError('');
+                  }}
+                  placeholder={restockBulkConfig ? 'e.g. 5' : 'e.g. 20'}
+                  className="h-13 w-full rounded-2xl border border-slate-300 bg-slate-50 px-4 text-lg font-extrabold text-slate-900 outline-none focus:border-teal-600 focus:bg-white focus:ring-2 focus:ring-teal-200 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:focus:border-teal-500 dark:focus:ring-teal-900"
+                  autoFocus
+                  required
+                />
+                <div className="mt-2 flex flex-wrap gap-2">
+                  {(restockBulkConfig ? [1, 2, 5, 10] : [10, 20, 50, 100]).map((chip) => (
+                    <button
+                      key={chip}
+                      type="button"
+                      onClick={() => setRestockQty(String(chip))}
+                      className="min-h-9 rounded-xl bg-teal-50 px-3 text-xs font-extrabold text-teal-800 ring-1 ring-teal-200/80 transition hover:bg-teal-100 dark:bg-teal-950/60 dark:text-teal-300 dark:ring-teal-800/70"
+                    >
+                      +{chip} {restockBulkConfig ? (chip === 1 ? 'pack' : 'packs') : ''}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {restockAddedUnits > 0 && (
+                <div className="flex items-center justify-between rounded-2xl border border-teal-200 bg-teal-50/80 px-4 py-2.5 text-sm font-bold text-teal-900 dark:border-teal-800/70 dark:bg-teal-950/50 dark:text-teal-200">
+                  <span>New Total Stock</span>
+                  <span className="text-base font-extrabold tabular-nums">
+                    {restockMed.stock_quantity} + {restockAddedUnits} = {restockNewTotal}
+                    {restockBulkConfig ? ' tabs' : ''}
+                  </span>
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label
+                    htmlFor="restock-batch"
+                    className="mb-1 block text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400"
+                  >
+                    Batch Number
+                  </label>
+                  <input
+                    id="restock-batch"
+                    type="text"
+                    value={restockBatch}
+                    onChange={(e) => setRestockBatch(e.target.value)}
+                    className="h-11 w-full rounded-xl border border-slate-300 bg-slate-50 px-3 text-sm font-semibold text-slate-900 outline-none focus:border-teal-600 focus:bg-white focus:ring-2 focus:ring-teal-200 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                    required
+                  />
+                </div>
+                <div>
+                  <label
+                    htmlFor="restock-expiry"
+                    className="mb-1 block text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400"
+                  >
+                    Expiry Date
+                  </label>
+                  <input
+                    id="restock-expiry"
+                    type="date"
+                    value={restockExpiry}
+                    onChange={(e) => setRestockExpiry(e.target.value)}
+                    className="h-11 w-full rounded-xl border border-slate-300 bg-slate-50 px-3 text-sm font-semibold text-slate-900 outline-none focus:border-teal-600 focus:bg-white focus:ring-2 focus:ring-teal-200 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                    required
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5 pt-1">
+                <button
+                  type="button"
+                  disabled={restockSaving}
+                  onClick={() => setRestockMed(null)}
+                  className="min-h-12 rounded-2xl border border-slate-300 bg-white font-bold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={restockSaving}
+                  className="flex min-h-12 items-center justify-center gap-2 rounded-2xl bg-teal-700 font-extrabold text-white shadow-sm hover:bg-teal-800 disabled:opacity-60 dark:bg-teal-600 dark:hover:bg-teal-500"
+                >
+                  {restockSaving && <Loader2 className="h-4 w-4 animate-spin" />}
+                  Update Stock
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ADJUST STOCK MODAL (Manual Adjustment / Damaged / Expired / Return) */}
+      {adjustMed && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4 backdrop-blur-xs"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="adjust-modal-title"
+          onClick={() => {
+            if (!adjustSaving) setAdjustMed(null);
+          }}
+        >
+          <div
+            className="w-full max-w-md overflow-hidden rounded-3xl bg-white shadow-2xl dark:border dark:border-slate-700 dark:bg-slate-900"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between bg-teal-700 px-5 py-4 text-white dark:bg-teal-800">
+              <div className="flex items-center gap-2.5">
+                <SlidersHorizontal className="h-5 w-5 text-teal-200" />
+                <div>
+                  <h2 id="adjust-modal-title" className="text-lg font-extrabold leading-tight">
+                    Adjust Stock
+                  </h2>
+                  <p className="text-xs text-teal-100">
+                    {adjustMed.name} • Batch {adjustMed.batch_number}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={adjustSaving}
+                onClick={() => setAdjustMed(null)}
+                className="flex h-10 w-10 items-center justify-center rounded-xl bg-white/15 hover:bg-white/25"
+                aria-label="Close"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleConfirmAdjust} noValidate className="space-y-4 p-5">
+              <div className="flex items-center justify-between rounded-2xl bg-slate-50 px-4 py-3 ring-1 ring-slate-200/80 dark:bg-slate-800/70 dark:ring-slate-700">
+                <span className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                  Current Stock
+                </span>
+                <span className="text-base font-extrabold text-slate-900 tabular-nums dark:text-slate-100">
+                  {adjustMed.stock_quantity}
+                </span>
+              </div>
+
+              {adjustError && (
+                <div className="rounded-2xl border border-red-200 bg-red-50 px-4 py-2.5 text-sm font-bold text-red-700 dark:border-red-800/70 dark:bg-red-950/60 dark:text-red-300">
+                  {adjustError}
+                </div>
+              )}
+
+              <div>
+                <label
+                  htmlFor="adjust-type"
+                  className="mb-1 block text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400"
+                >
+                  Movement Type
+                </label>
+                <select
+                  id="adjust-type"
+                  value={adjustType}
+                  onChange={(e) => {
+                    const next = e.target.value as AdjustModalType;
+                    setAdjustType(next);
+                    if (next === 'stock_received' || next === 'customer_return') {
+                      setAdjustDirection('add');
+                    } else if (next === 'damaged' || next === 'expired') {
+                      setAdjustDirection('remove');
+                    }
+                    setAdjustError('');
+                  }}
+                  className="h-12 w-full rounded-xl border border-slate-300 bg-slate-50 px-3.5 text-sm font-bold text-slate-900 outline-none focus:border-teal-600 focus:bg-white dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                >
+                  <option value="manual_adjustment">Manual Stock Adjustment</option>
+                  <option value="damaged">Damaged Stock (Remove)</option>
+                  <option value="expired">Expired Stock (Remove)</option>
+                  <option value="customer_return">Customer Return (Add)</option>
+                  <option value="stock_received">Stock Received (Add)</option>
+                </select>
+              </div>
+
+              {adjustType === 'manual_adjustment' && (
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setAdjustDirection('add')}
+                    className={`min-h-11 rounded-xl border-2 text-sm font-extrabold transition ${
+                      adjustDirection === 'add'
+                        ? 'border-emerald-600 bg-emerald-600 text-white'
+                        : 'border-slate-200 bg-slate-50 text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200'
+                    }`}
+                  >
+                    + Add Stock
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAdjustDirection('remove')}
+                    className={`min-h-11 rounded-xl border-2 text-sm font-extrabold transition ${
+                      adjustDirection === 'remove'
+                        ? 'border-red-600 bg-red-600 text-white'
+                        : 'border-slate-200 bg-slate-50 text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200'
+                    }`}
+                  >
+                    − Remove Stock
+                  </button>
+                </div>
+              )}
+
+              <div>
+                <label
+                  htmlFor="adjust-qty"
+                  className="mb-1 block text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400"
+                >
+                  Quantity
+                </label>
+                <input
+                  id="adjust-qty"
+                  type="number"
+                  min="1"
+                  step="1"
+                  value={adjustQty}
+                  onChange={(e) => {
+                    setAdjustQty(e.target.value);
+                    if (adjustError) setAdjustError('');
+                  }}
+                  placeholder="e.g. 5"
+                  className="h-12 w-full rounded-xl border border-slate-300 bg-slate-50 px-3.5 text-lg font-extrabold text-slate-900 outline-none focus:border-teal-600 focus:bg-white dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                  required
+                />
+              </div>
+
+              {adjustSignedDelta !== 0 && (
+                <div
+                  className={`flex items-center justify-between rounded-2xl border px-4 py-2.5 text-sm font-bold tabular-nums ${
+                    adjustMed.stock_quantity + adjustSignedDelta < 0
+                      ? 'border-red-300 bg-red-50 text-red-700 dark:border-red-800 dark:bg-red-950/60 dark:text-red-300'
+                      : 'border-teal-200 bg-teal-50/80 text-teal-900 dark:border-teal-800/70 dark:bg-teal-950/50 dark:text-teal-200'
+                  }`}
+                >
+                  <span>Balance Preview</span>
+                  <span className="font-extrabold">
+                    {adjustMed.stock_quantity}{' '}
+                    {adjustSignedDelta > 0 ? `+ ${adjustSignedDelta}` : `− ${Math.abs(adjustSignedDelta)}`}{' '}
+                    = {adjustMed.stock_quantity + adjustSignedDelta}
+                  </span>
+                </div>
+              )}
+
+              <div>
+                <label
+                  htmlFor="adjust-reason"
+                  className="mb-1 block text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400"
+                >
+                  Reason <span className="text-red-600 dark:text-red-400">*</span>
+                </label>
+                <input
+                  id="adjust-reason"
+                  type="text"
+                  value={adjustReason}
+                  onChange={(e) => {
+                    setAdjustReason(e.target.value);
+                    if (adjustError) setAdjustError('');
+                  }}
+                  placeholder="e.g. Shelf count correction, broken bottle"
+                  className="h-11 w-full rounded-xl border border-slate-300 bg-slate-50 px-3 text-sm font-medium text-slate-900 outline-none focus:border-teal-600 focus:bg-white dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                  aria-required="true"
+                  required
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="adjust-notes"
+                  className="mb-1 block text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400"
+                >
+                  Notes (optional)
+                </label>
+                <input
+                  id="adjust-notes"
+                  type="text"
+                  value={adjustNotes}
+                  onChange={(e) => setAdjustNotes(e.target.value)}
+                  placeholder="Optional reference or details"
+                  className="h-11 w-full rounded-xl border border-slate-300 bg-slate-50 px-3 text-sm font-medium text-slate-900 outline-none focus:border-teal-600 focus:bg-white dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5 pt-1">
+                <button
+                  type="button"
+                  disabled={adjustSaving}
+                  onClick={() => setAdjustMed(null)}
+                  className="min-h-12 rounded-2xl border border-slate-300 bg-white font-bold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={adjustSaving}
+                  className="flex min-h-12 items-center justify-center gap-2 rounded-2xl bg-teal-700 font-extrabold text-white shadow-sm hover:bg-teal-800 disabled:opacity-60 dark:bg-teal-600 dark:hover:bg-teal-500"
+                >
+                  {adjustSaving && <Loader2 className="h-4 w-4 animate-spin" />}
+                  Save Adjustment
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* RECEIPT MODAL OPENED FROM STOCK HISTORY */}
+      {receiptSale && (
+        <ReceiptModal
+          sale={receiptSale}
+          profile={profile}
+          patients={patients}
+          onClose={() => setReceiptSale(null)}
+          onSaleVoided={async (updated) => {
+            setReceiptSale(updated);
+            setHistoryRefreshKey((k) => k + 1);
+            await onRefresh();
+          }}
+          title="Related Sale Receipt"
+        />
+      )}
+
+      {/* DELETE CONFIRMATION MODAL */}
+      {deletingMed && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4 backdrop-blur-xs"
+          role="alertdialog"
+          aria-modal="true"
+        >
+          <div className="w-full max-w-sm rounded-3xl bg-white p-6 text-center shadow-2xl dark:border dark:border-slate-700 dark:bg-slate-900">
+            <div className="mx-auto mb-3 flex h-14 w-14 items-center justify-center rounded-full bg-red-100 text-red-600 dark:bg-red-950/70 dark:text-red-400">
+              <Trash2 className="h-7 w-7" />
+            </div>
+            <h2 className="text-xl font-extrabold text-slate-900 dark:text-slate-100">
+              Delete Medicine?
+            </h2>
+            <p className="mt-2 text-sm text-slate-600 dark:text-slate-400">
+              Remove <span className="font-bold text-slate-900 dark:text-slate-100">{deletingMed.name}</span>{' '}
+              (Batch {deletingMed.batch_number}) from your inventory?
+            </p>
+            {deleteError && (
+              <div className="mt-3 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs font-bold text-red-700 dark:border-red-800/70 dark:bg-red-950/60 dark:text-red-300">
+                {deleteError}
+              </div>
+            )}
+            <div className="mt-5 grid grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                onClick={() => setDeletingMed(null)}
+                className="min-h-12 rounded-2xl border border-slate-300 bg-white font-bold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={() => void handleConfirmDelete()}
+                className="flex min-h-12 items-center justify-center gap-2 rounded-2xl bg-red-600 font-extrabold text-white hover:bg-red-700 disabled:opacity-60"
+              >
+                {deleting && <Loader2 className="h-4 w-4 animate-spin" />}
+                Delete
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,151 @@
+export const MEDICINE_CATEGORIES = [
+  'Tablets',
+  'Syrup',
+  'Injection',
+  'Cream',
+  'Antibiotic',
+  'Painkiller',
+  'Vitamins',
+  'First Aid',
+] as const;
+
+export type MedicineCategory = (typeof MEDICINE_CATEGORIES)[number];
+
+export const PAYMENT_METHODS = [
+  'Cash',
+  'MTN MoMo',
+  'Telecel Cash',
+  'Card',
+] as const;
+
+export type StandardPaymentMethod = (typeof PAYMENT_METHODS)[number];
+export type PaymentMethod = StandardPaymentMethod | 'Credit';
+
+export type ExpiryStatus = 'expired' | 'expiring' | 'ok';
+
+export interface PharmacyProfile {
+  id: string;
+  pharmacy_name: string;
+  pharmacist_name: string;
+  license_number: string;
+  phone: string;
+  location: string;
+  currency: string;
+}
+
+export interface Supplier {
+  id: string;
+  name: string;
+  phone: string;
+  location: string;
+  created_at: string;
+}
+
+export interface Medicine {
+  id: string;
+  name: string;
+  generic_name: string;
+  brand: string;
+  category: MedicineCategory;
+  strength: string;
+  selling_price: number;
+  cost_price: number;
+  stock_quantity: number;
+  batch_number: string;
+  expiry_date: string; // YYYY-MM-DD
+  supplier_id: string | null;
+  supplier_name: string;
+  requires_prescription: boolean;
+  created_at: string;
+  updated_at?: string;
+}
+
+export interface Patient {
+  id: string;
+  name: string;
+  phone: string;
+  amount_owed: number;
+  created_at: string;
+}
+
+export interface SaleItem {
+  id: string;
+  sale_id: string;
+  medicine_id: string | null;
+  medicine_name: string;
+  generic_name: string;
+  strength: string;
+  batch_number: string;
+  expiry_date: string;
+  dosage_instruction: string;
+  quantity: number;
+  unit_price: number;
+  unit_cost: number;
+  line_total: number;
+  requires_prescription: boolean;
+}
+
+export type SaleStatus = 'completed' | 'voided';
+
+export interface Sale {
+  id: string;
+  receipt_number: string;
+  patient_id: string | null;
+  patient_name: string;
+  doctor_name: string;
+  payment_method: PaymentMethod;
+  is_credit: boolean;
+  credit_paid: number;
+  total_amount: number;
+  total_profit: number;
+  items_count: number;
+  status?: SaleStatus;
+  void_reason?: string;
+  voided_at?: string | null;
+  created_at: string;
+  items: SaleItem[];
+}
+
+export interface CartItem {
+  medicine: Medicine;
+  quantity: number;
+  dosage_instruction: string;
+  sell_unit?: 'tablet' | 'strip' | 'pack';
+  unit_label?: string;
+  unit_price?: number;
+  tablets_per_unit?: number;
+}
+
+export type StockMovementType =
+  | 'sale'
+  | 'sale_void'
+  | 'stock_received'
+  | 'manual_adjustment'
+  | 'damaged'
+  | 'expired'
+  | 'customer_return'
+  | 'initial_stock';
+
+export interface StockMovement {
+  id: string;
+  user_id: string;
+  medicine_id: string | null;
+  medicine_name: string;
+  batch_number: string;
+  expiry_date: string | null;
+  movement_type: StockMovementType;
+  quantity_before: number;
+  quantity_changed: number;
+  quantity_after: number;
+  reference_id: string | null;
+  reference_type: string;
+  reason: string;
+  notes: string;
+  idempotency_key?: string | null;
+  created_at: string;
+}
+
+export interface AuthUser {
+  id: string;
+  email: string;
+}
