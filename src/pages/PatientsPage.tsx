@@ -8,9 +8,11 @@ import {
   X,
   Loader2,
   Banknote,
+  Pencil,
 } from 'lucide-react';
+import { useNotifications } from '../context/NotificationContext';
 import { formatDateTime, formatGHS } from '../lib/format';
-import { addPatient, recordPatientPayment } from '../lib/store';
+import { addPatient, recordPatientPayment, updatePatient } from '../lib/store';
 import type { Patient, Sale } from '../types';
 
 interface PatientsPageProps {
@@ -20,9 +22,11 @@ interface PatientsPageProps {
 }
 
 export function PatientsPage({ patients, sales, onRefresh }: PatientsPageProps) {
+  const notify = useNotifications();
   const [filter, setFilter] = useState<'all' | 'owing'>('all');
 
-  const [addOpen, setAddOpen] = useState(false);
+  const [formOpen, setFormOpen] = useState(false);
+  const [editingPatient, setEditingPatient] = useState<Patient | null>(null);
   const [name, setName] = useState('');
   const [phone, setPhone] = useState('');
   const [error, setError] = useState('');
@@ -44,20 +48,54 @@ export function PatientsPage({ patients, sales, onRefresh }: PatientsPageProps) 
 
   const displayed = filter === 'owing' ? owingPatients : patients;
 
-  const handleAddPatient = async (e: FormEvent) => {
+  const openAddPatient = () => {
+    setEditingPatient(null);
+    setName('');
+    setPhone('');
+    setError('');
+    setFormOpen(true);
+  };
+
+  const openEditPatient = (patient: Patient) => {
+    setEditingPatient(patient);
+    setName(patient.name);
+    setPhone(patient.phone);
+    setError('');
+    setFormOpen(true);
+  };
+
+  const handleSavePatient = async (e: FormEvent) => {
     e.preventDefault();
+    if (saving) return;
     setError('');
     if (!name.trim()) return setError('Patient Name is required.');
 
+    const isEditing = Boolean(editingPatient);
+    const cleanName = name.trim();
     setSaving(true);
     try {
-      await addPatient({ name, phone });
+      if (editingPatient) {
+        await updatePatient(editingPatient.id, { name, phone });
+      } else {
+        await addPatient({ name, phone });
+      }
       setName('');
       setPhone('');
-      setAddOpen(false);
+      setEditingPatient(null);
+      setFormOpen(false);
       await onRefresh();
+      notify.success(
+        isEditing ? 'Patient updated successfully!' : 'Patient added successfully!',
+        isEditing
+          ? `${cleanName} details have been updated.`
+          : `${cleanName} has been added to your customers.`
+      );
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to add patient.');
+      const classified = notify.notifyError(
+        isEditing ? 'Update patient' : 'Add patient',
+        err
+      );
+      setError(classified.message);
     } finally {
       setSaving(false);
     }
@@ -71,7 +109,7 @@ export function PatientsPage({ patients, sales, onRefresh }: PatientsPageProps) 
 
   const handleRecordPayment = async (e: FormEvent) => {
     e.preventDefault();
-    if (!payingPatient) return;
+    if (!payingPatient || saving) return;
     setPayError('');
 
     const amount = Number(payAmount);
@@ -79,14 +117,22 @@ export function PatientsPage({ patients, sales, onRefresh }: PatientsPageProps) 
       return setPayError('Please enter a valid amount greater than 0.');
     }
 
+    const patientName = payingPatient.name;
     setSaving(true);
     try {
-      await recordPatientPayment(payingPatient.id, amount);
+      const remaining = await recordPatientPayment(payingPatient.id, amount);
       setPayingPatient(null);
       setPayAmount('');
       await onRefresh();
+      notify.success(
+        'Payment recorded successfully!',
+        remaining > 0
+          ? `${formatGHS(amount)} received from ${patientName}. Remaining balance: ${formatGHS(remaining)}.`
+          : `${formatGHS(amount)} received from ${patientName}. Credit balance cleared.`
+      );
     } catch (err) {
-      setPayError(err instanceof Error ? err.message : 'Could not record payment.');
+      const classified = notify.notifyError('Record payment', err);
+      setPayError(classified.message);
     } finally {
       setSaving(false);
     }
@@ -105,12 +151,7 @@ export function PatientsPage({ patients, sales, onRefresh }: PatientsPageProps) 
         </div>
         <button
           type="button"
-          onClick={() => {
-            setName('');
-            setPhone('');
-            setError('');
-            setAddOpen(true);
-          }}
+          onClick={openAddPatient}
           className="flex min-h-14 items-center justify-center gap-2 rounded-2xl bg-teal-700 px-6 py-3 text-base font-extrabold text-white shadow-lg shadow-teal-700/20 transition hover:bg-teal-800 active:scale-[0.99] dark:bg-teal-600 dark:hover:bg-teal-500"
         >
           <Plus className="h-5 w-5" />
@@ -245,24 +286,36 @@ export function PatientsPage({ patients, sales, onRefresh }: PatientsPageProps) 
                   </div>
                 )}
 
-                {owes && (
+                <div className="mt-4 flex flex-wrap gap-2">
+                  {owes && (
+                    <button
+                      type="button"
+                      onClick={() => openPayModal(patient)}
+                      className="flex min-h-12 flex-1 items-center justify-center gap-2 rounded-2xl bg-teal-700 px-4 text-sm font-extrabold text-white shadow-sm transition hover:bg-teal-800 active:scale-[0.99] dark:bg-teal-600 dark:hover:bg-teal-500"
+                    >
+                      <Banknote className="h-5 w-5" />
+                      Record Payment
+                    </button>
+                  )}
                   <button
                     type="button"
-                    onClick={() => openPayModal(patient)}
-                    className="mt-4 flex min-h-13 w-full items-center justify-center gap-2 rounded-2xl bg-teal-700 px-4 text-base font-extrabold text-white shadow-sm transition hover:bg-teal-800 active:scale-[0.99] dark:bg-teal-600 dark:hover:bg-teal-500"
+                    onClick={() => openEditPatient(patient)}
+                    className={`flex min-h-12 items-center justify-center gap-1.5 rounded-2xl border border-slate-300 bg-white px-4 text-sm font-bold text-slate-700 transition hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700 ${
+                      owes ? 'shrink-0' : 'w-full'
+                    }`}
                   >
-                    <Banknote className="h-5 w-5" />
-                    Record Payment
+                    <Pencil className="h-4 w-4" />
+                    Edit
                   </button>
-                )}
+                </div>
               </div>
             );
           })}
         </div>
       )}
 
-      {/* Add Patient Modal */}
-      {addOpen && (
+      {/* Add / Edit Patient Modal */}
+      {formOpen && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4 backdrop-blur-xs"
           role="dialog"
@@ -270,17 +323,20 @@ export function PatientsPage({ patients, sales, onRefresh }: PatientsPageProps) 
         >
           <div className="w-full max-w-md overflow-hidden rounded-3xl bg-white shadow-2xl dark:border dark:border-slate-700 dark:bg-slate-900">
             <div className="flex items-center justify-between bg-teal-700 px-5 py-4 text-white dark:bg-teal-800">
-              <h2 className="text-xl font-extrabold">Add Patient / Customer</h2>
+              <h2 className="text-xl font-extrabold">
+                {editingPatient ? 'Edit Patient / Customer' : 'Add Patient / Customer'}
+              </h2>
               <button
                 type="button"
-                onClick={() => setAddOpen(false)}
-                className="flex h-11 w-11 items-center justify-center rounded-xl bg-white/15 hover:bg-white/25"
+                disabled={saving}
+                onClick={() => setFormOpen(false)}
+                className="flex h-11 w-11 items-center justify-center rounded-xl bg-white/15 hover:bg-white/25 disabled:opacity-60"
                 aria-label="Close"
               >
                 <X className="h-6 w-6" />
               </button>
             </div>
-            <form onSubmit={handleAddPatient} className="space-y-4 p-5">
+            <form onSubmit={handleSavePatient} className="space-y-4 p-5">
               {error && (
                 <div className="rounded-2xl border border-red-200 bg-red-50 px-4 py-3 text-sm font-bold text-red-700 dark:border-red-800/70 dark:bg-red-950/60 dark:text-red-300">
                   {error}
@@ -314,8 +370,9 @@ export function PatientsPage({ patients, sales, onRefresh }: PatientsPageProps) 
               <div className="grid grid-cols-2 gap-2.5 pt-1">
                 <button
                   type="button"
-                  onClick={() => setAddOpen(false)}
-                  className="min-h-13 rounded-2xl border border-slate-300 bg-white font-bold text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                  disabled={saving}
+                  onClick={() => setFormOpen(false)}
+                  className="min-h-13 rounded-2xl border border-slate-300 bg-white font-bold text-slate-700 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
                 >
                   Cancel
                 </button>
@@ -325,7 +382,7 @@ export function PatientsPage({ patients, sales, onRefresh }: PatientsPageProps) 
                   className="flex min-h-13 items-center justify-center gap-2 rounded-2xl bg-teal-700 font-extrabold text-white hover:bg-teal-800 disabled:opacity-60 dark:bg-teal-600 dark:hover:bg-teal-500"
                 >
                   {saving && <Loader2 className="h-5 w-5 animate-spin" />}
-                  Add Patient
+                  {editingPatient ? 'Save Changes' : 'Add Patient'}
                 </button>
               </div>
             </form>

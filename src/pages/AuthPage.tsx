@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import { ThemeToggle } from '../components/ThemeToggle';
 import { useAuth } from '../context/AuthContext';
+import { useNotifications } from '../context/NotificationContext';
 import { DEMO_EMAIL, DEMO_PASSWORD } from '../lib/localSeed';
 
 interface AuthPageProps {
@@ -46,6 +47,7 @@ const HIGHLIGHTS = [
 
 export function AuthPage({ initialMode }: AuthPageProps) {
   const { signIn, signUp, isSupabaseConfigured } = useAuth();
+  const notify = useNotifications();
   const navigate = useNavigate();
   const location = useLocation();
 
@@ -96,6 +98,7 @@ export function AuthPage({ initialMode }: AuthPageProps) {
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
+    if (submitting) return;
     setError('');
     setSuccessMsg('');
 
@@ -127,6 +130,7 @@ export function AuthPage({ initialMode }: AuthPageProps) {
     try {
       if (mode === 'login') {
         await signIn(email, password);
+        notify.success('Signed in successfully!', 'Welcome back to PharmaMate POS.');
         navigate(getRedirectTarget(), { replace: true });
       } else {
         const res = await signUp({
@@ -137,19 +141,22 @@ export function AuthPage({ initialMode }: AuthPageProps) {
           phone,
         });
         if (res.needsEmailConfirmation) {
-          setSuccessMsg(
-            'Account created! Please check your email to confirm, then log in.'
-          );
+          const msg = 'Account created! Please check your email to confirm, then log in.';
+          setSuccessMsg(msg);
+          notify.info('Check your email to confirm', msg);
           setMode('login');
           navigate('/login', { replace: true, state: location.state });
         } else if (res.user) {
+          notify.success('Account created successfully!', 'Welcome to PharmaMate POS.');
           navigate(getRedirectTarget(), { replace: true });
         }
       }
     } catch (err) {
-      setError(
-        err instanceof Error ? err.message : 'Something went wrong. Please try again.'
+      const classified = notify.notifyError(
+        mode === 'login' ? 'Sign in' : 'Sign up',
+        err
       );
+      setError(classified.message);
     } finally {
       setSubmitting(false);
     }

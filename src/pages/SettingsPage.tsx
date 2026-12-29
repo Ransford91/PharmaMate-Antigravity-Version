@@ -8,6 +8,7 @@ import {
   AlertCircle,
 } from 'lucide-react';
 import { ThemeToggle } from '../components/ThemeToggle';
+import { useNotifications } from '../context/NotificationContext';
 import { savePharmacyProfile } from '../lib/store';
 import { isSupabaseConfigured } from '../lib/supabase';
 import type { PharmacyProfile } from '../types';
@@ -23,6 +24,7 @@ export function SettingsPage({
   onSaved,
   onSignOut,
 }: SettingsPageProps) {
+  const notify = useNotifications();
   const [pharmacyName, setPharmacyName] = useState(profile.pharmacy_name);
   const [pharmacistName, setPharmacistName] = useState(profile.pharmacist_name);
   const [licenseNumber, setLicenseNumber] = useState(profile.license_number);
@@ -34,6 +36,7 @@ export function SettingsPage({
 
   const handleSave = async (e: FormEvent) => {
     e.preventDefault();
+    if (saving) return;
     setSavedMsg('');
     setError('');
     if (!pharmacyName.trim()) {
@@ -54,8 +57,13 @@ export function SettingsPage({
       });
       onSaved(updated);
       setSavedMsg('Settings saved! Receipts will now use these details.');
+      notify.success(
+        'Settings updated successfully!',
+        'Receipts will now use your updated pharmacy details.'
+      );
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to save settings.');
+      const classified = notify.notifyError('Update settings', err);
+      setError(classified.message);
     } finally {
       setSaving(false);
     }

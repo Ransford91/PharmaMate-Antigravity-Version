@@ -56,6 +56,9 @@ export interface Medicine {
   supplier_id: string | null;
   supplier_name: string;
   requires_prescription: boolean;
+  is_archived?: boolean;
+  archived_at?: string | null;
+  archived_reason?: string;
   created_at: string;
   updated_at?: string;
 }
@@ -77,6 +80,7 @@ export interface SaleItem {
   strength: string;
   batch_number: string;
   expiry_date: string;
+  batch_id?: string | null;
   dosage_instruction: string;
   quantity: number;
   unit_price: number;
@@ -133,6 +137,7 @@ export interface StockMovement {
   medicine_name: string;
   batch_number: string;
   expiry_date: string | null;
+  batch_id?: string | null;
   movement_type: StockMovementType;
   quantity_before: number;
   quantity_changed: number;
@@ -143,6 +148,24 @@ export interface StockMovement {
   notes: string;
   idempotency_key?: string | null;
   created_at: string;
+}
+
+export interface MedicineBatch {
+  id: string;
+  user_id: string;
+  medicine_id: string;
+  batch_number: string;
+  expiry_date: string; // YYYY-MM-DD
+  quantity_received: number;
+  quantity_remaining: number;
+  unit_cost: number;
+  selling_price: number;
+  supplier_id: string | null;
+  supplier_name: string;
+  is_opening_balance: boolean;
+  idempotency_key?: string | null;
+  created_at: string;
+  updated_at?: string;
 }
 
 export interface AuthUser {

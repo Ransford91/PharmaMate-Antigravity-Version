@@ -17,6 +17,7 @@ import {
   formatDateTime,
   formatGHS,
 } from '../lib/format';
+import { useNotifications } from '../context/NotificationContext';
 import { voidSale } from '../lib/store';
 import type { Patient, PharmacyProfile, Sale } from '../types';
 
@@ -443,6 +444,7 @@ export function ReceiptModal({
   onSaleVoided,
   title = 'Sale Receipt',
 }: ReceiptModalProps) {
+  const notify = useNotifications();
   const [sale, setSale] = useState<Sale>(initialSale);
   const matchedPatient = sale.patient_id
     ? patients.find((p) => p.id === sale.patient_id)
@@ -483,6 +485,7 @@ export function ReceiptModal({
   };
 
   const handleConfirmVoid = async () => {
+    if (voiding) return;
     setVoiding(true);
     setVoidError('');
     try {
@@ -496,12 +499,13 @@ export function ReceiptModal({
       setSale(updatedSale);
       setConfirmVoidOpen(false);
       await onSaleVoided?.(updatedSale);
-    } catch (err) {
-      setVoidError(
-        err instanceof Error
-          ? err.message
-          : 'Could not cancel this sale. Please try again.'
+      notify.success(
+        'Sale voided successfully!',
+        `Receipt ${sale.receipt_number} canceled and stock restored.`
       );
+    } catch (err) {
+      const classified = notify.notifyError('Void sale', err);
+      setVoidError(classified.message);
     } finally {
       setVoiding(false);
     }
@@ -674,7 +678,7 @@ export function ReceiptModal({
                       value={whatsappPhone}
                       onChange={(e) => setWhatsappPhone(e.target.value)}
                       placeholder="e.g. 0244123456"
-                      className="h-12 w-full rounded-xl border border-emerald-300 bg-white px-4 text-base text-slate-900 outline-none focus:border-emerald-600 focus:ring-2 focus:ring-emerald-200 dark:border-emerald-700 dark:bg-slate-900 dark:text-slate-100"
+                      className="h-12 w-full rounded-xl border border-emerald-300 bg-white px-4 text-base text-slate-900 outline-none transition focus:border-emerald-600 focus:ring-2 focus:ring-emerald-200 dark:border-emerald-700 dark:bg-slate-900 dark:text-slate-100 dark:focus:border-emerald-500 dark:focus:bg-slate-900 dark:focus:ring-emerald-900"
                     />
                     <p className="mt-1 text-xs text-emerald-800 dark:text-emerald-300/90">
                       Leave empty to pick any contact directly in WhatsApp.
