@@ -15,6 +15,7 @@ import {
   buildWhatsAppUrl,
   isLowStock,
 } from '../lib/format';
+import { useNotifications } from '../context/NotificationContext';
 import { addSupplier, deleteSupplier, updateSupplier } from '../lib/store';
 import type { Medicine, PharmacyProfile, Supplier } from '../types';
 
@@ -31,6 +32,7 @@ export function SuppliersPage({
   medicines,
   onRefresh,
 }: SuppliersPageProps) {
+  const notify = useNotifications();
   const [formOpen, setFormOpen] = useState(false);
   const [editing, setEditing] = useState<Supplier | null>(null);
   const [name, setName] = useState('');
@@ -61,10 +63,13 @@ export function SuppliersPage({
 
   const handleSave = async (e: FormEvent) => {
     e.preventDefault();
+    if (saving) return;
     setError('');
     if (!name.trim()) return setError('Supplier Name is required.');
     if (!phone.trim()) return setError('Phone Number is required.');
 
+    const isEditing = Boolean(editing);
+    const cleanName = name.trim();
     setSaving(true);
     try {
       if (editing) {
@@ -74,23 +79,39 @@ export function SuppliersPage({
       }
       setFormOpen(false);
       await onRefresh();
+      notify.success(
+        isEditing ? 'Supplier updated successfully!' : 'Supplier added successfully!',
+        isEditing
+          ? `${cleanName} details have been updated.`
+          : `${cleanName} has been added to your suppliers.`
+      );
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not save supplier.');
+      const classified = notify.notifyError(
+        isEditing ? 'Update supplier' : 'Add supplier',
+        err
+      );
+      setError(classified.message);
     } finally {
       setSaving(false);
     }
   };
 
   const handleConfirmDelete = async () => {
-    if (!deleting) return;
+    if (!deleting || saving) return;
+    const targetName = deleting.name;
     setSaving(true);
     setDeleteError('');
     try {
       await deleteSupplier(deleting.id);
       setDeleting(null);
       await onRefresh();
+      notify.success(
+        'Supplier deleted successfully!',
+        `${targetName} was removed from your suppliers.`
+      );
     } catch (err) {
-      setDeleteError(err instanceof Error ? err.message : 'Unable to delete supplier.');
+      const classified = notify.notifyError('Delete supplier', err);
+      setDeleteError(classified.message);
     } finally {
       setSaving(false);
     }
@@ -340,8 +361,9 @@ export function SuppliersPage({
             <div className="mt-5 grid grid-cols-2 gap-2.5">
               <button
                 type="button"
+                disabled={saving}
                 onClick={() => setDeleting(null)}
-                className="min-h-12 rounded-2xl border border-slate-300 font-bold text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                className="min-h-12 rounded-2xl border border-slate-300 font-bold text-slate-700 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
               >
                 Cancel
               </button>
@@ -349,8 +371,9 @@ export function SuppliersPage({
                 type="button"
                 disabled={saving}
                 onClick={() => void handleConfirmDelete()}
-                className="min-h-12 rounded-2xl bg-red-600 font-extrabold text-white hover:bg-red-700"
+                className="flex min-h-12 items-center justify-center gap-2 rounded-2xl bg-red-600 font-extrabold text-white hover:bg-red-700 disabled:opacity-60"
               >
+                {saving && <Loader2 className="h-4 w-4 animate-spin" />}
                 Delete
               </button>
             </div>

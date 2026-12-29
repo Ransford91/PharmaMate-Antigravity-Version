@@ -23,6 +23,7 @@ import {
 import { MedicineBadges } from '../components/MedicineBadges';
 import { ReceiptModal } from '../components/ReceiptModal';
 import { SellUnitModal } from '../components/SellUnitModal';
+import { useNotifications } from '../context/NotificationContext';
 import {
   formatShortGHS,
   formatTabletsPerStrip,
@@ -68,6 +69,7 @@ export function PosPage({
   patients,
   onSaleCompleted,
 }: PosPageProps) {
+  const notify = useNotifications();
   const [searchParams, setSearchParams] = useSearchParams();
   const handledSellIdRef = useRef<string | null>(null);
 
@@ -318,6 +320,7 @@ export function PosPage({
   };
 
   const finalizeSale = async (patientNameOverride?: string, doctorNameOverride?: string) => {
+    if (submitting) return;
     setSubmitting(true);
     setErrorMsg('');
     setRxError('');
@@ -398,12 +401,16 @@ export function PosPage({
       setLowStockAfterSale(newlyLow);
       setCompletedSale(sale);
       await onSaleCompleted(sale);
+      notify.success(
+        'Sale completed successfully!',
+        `Receipt ${sale.receipt_number} • ${formatGHS(sale.total_amount)} (${sale.payment_method}).`
+      );
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Checkout failed. Please try again.';
+      const classified = notify.notifyError('Complete sale', err);
       if (showRxModal) {
-        setRxError(msg);
+        setRxError(classified.message);
       } else {
-        setErrorMsg(msg);
+        setErrorMsg(classified.message);
       }
     } finally {
       setSubmitting(false);
@@ -804,7 +811,7 @@ export function PosPage({
                     }
                     setSelectedPatientId(e.target.value);
                   }}
-                  className={`h-11 w-full rounded-xl bg-white pl-9 pr-3 text-sm font-semibold text-slate-900 outline-none transition dark:bg-slate-900 dark:text-slate-100 ${
+                  className={`h-11 w-full rounded-xl bg-white pl-9 pr-3 text-sm font-semibold text-slate-900 outline-none transition dark:bg-slate-900 dark:text-slate-100 dark:focus:bg-slate-900 ${
                     needsCreditCustomer
                       ? 'border-2 border-orange-400 ring-2 ring-orange-100 focus:border-orange-500 dark:border-orange-500/80 dark:ring-orange-950/60'
                       : 'border border-slate-200 focus:border-teal-600 focus:ring-2 focus:ring-teal-200 dark:border-slate-700 dark:focus:border-teal-500 dark:focus:ring-teal-900'
@@ -907,7 +914,7 @@ export function PosPage({
                 value={cashReceived}
                 onChange={(e) => setCashReceived(e.target.value)}
                 placeholder="GH¢"
-                className="h-9.5 w-24 shrink-0 rounded-xl border border-slate-200 bg-slate-50 px-2.5 text-sm font-bold text-slate-900 tabular-nums outline-none focus:border-teal-600 focus:bg-white focus:ring-2 focus:ring-teal-200 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:focus:border-teal-500"
+                className="h-9.5 w-24 shrink-0 rounded-xl border border-slate-200 bg-slate-50 px-2.5 text-sm font-bold text-slate-900 tabular-nums outline-none transition focus:border-teal-600 focus:bg-white focus:ring-2 focus:ring-teal-200 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:focus:border-teal-500 dark:focus:bg-slate-800 dark:focus:ring-teal-900"
               />
               <div className="flex flex-1 gap-1 overflow-x-auto">
                 <button

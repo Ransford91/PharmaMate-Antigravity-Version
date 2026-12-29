@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { Fragment, useEffect, useMemo, useState, type FormEvent } from 'react';
 import {
   Plus,
   Search,
@@ -22,10 +22,17 @@ import {
   PackagePlus,
   History,
   SlidersHorizontal,
+  ChevronDown,
+  ChevronUp,
+  Layers,
+  Archive,
+  ArchiveRestore,
 } from 'lucide-react';
 import { MedicineBadges } from '../components/MedicineBadges';
+import { MedicineBatchesPanel } from '../components/MedicineBatchesPanel';
 import { ReceiptModal } from '../components/ReceiptModal';
 import { StockHistoryView } from '../components/StockHistoryView';
+import { useNotifications } from '../context/NotificationContext';
 import {
   formatShortGHS,
   formatTabletsPerStrip,
@@ -44,16 +51,29 @@ import {
   isLowStock,
 } from '../lib/format';
 import {
+  canAttemptPermanentDelete,
+  classifyBatchFoundationError,
+  getPermanentDeleteBlockedMessage,
+  shouldLockBatchFields,
+  type BatchFoundationStatus,
+} from '../lib/batchFoundation';
+import {
   addMedicine,
   adjustMedicineStock,
+  archiveMedicine,
+  BatchesNotMigratedError,
+  checkMedicineDeleteEligibility,
   createMovementIdempotencyKey,
   deleteMedicine,
+  loadMedicineBatches,
   loadSaleById,
+  restoreMedicine,
   updateMedicine,
 } from '../lib/store';
 import {
   MEDICINE_CATEGORIES,
   type Medicine,
+  type MedicineBatch,
   type MedicineCategory,
   type Patient,
   type PharmacyProfile,
@@ -62,7 +82,12 @@ import {
   type Supplier,
 } from '../types';
 
-export type InventoryAlertFilter = 'all' | 'expired' | 'expiring' | 'low-stock';
+export type InventoryAlertFilter =
+  | 'all'
+  | 'expired'
+  | 'expiring'
+  | 'low-stock'
+  | 'archived';
 
 type AdjustModalType = Exclude<StockMovementType, 'sale' | 'sale_void' | 'initial_stock'>;
 
@@ -133,10 +158,21 @@ export function InventoryPage({
   onSellMedicine,
   onRefresh,
 }: InventoryPageProps) {
+  const notify = useNotifications();
   const [activeTab, setActiveTab] = useState<'medicines' | 'history'>('medicines');
   const [historyRefreshKey, setHistoryRefreshKey] = useState(0);
   const [receiptSale, setReceiptSale] = useState<Sale | null>(null);
   const [receiptLoadError, setReceiptLoadError] = useState('');
+
+  // Multi-batch viewer state (V2.03.01 read-only)
+  const [allBatches, setAllBatches] = useState<MedicineBatch[]>([]);
+  const [batchStatus, setBatchStatus] = useState<BatchFoundationStatus>('unknown');
+  const [batchesLoading, setBatchesLoading] = useState(true);
+  const [batchesError, setBatchesError] = useState('');
+  const [batchesRetryTick, setBatchesRetryTick] = useState(0);
+  const batchesFallback = batchStatus === 'missing';
+  const [expandedBatchIds, setExpandedBatchIds] = useState<Set<string>>(() => new Set());
+  const retryLoadBatches = () => setBatchesRetryTick((t) => t + 1);
 
   const [search, setSearch] = useState('');
   const [categoryFilter, setCategoryFilter] = useState<string>('All');
@@ -145,6 +181,7 @@ export function InventoryPage({
 
   const [formOpen, setFormOpen] = useState(false);
   const [editingMed, setEditingMed] = useState<Medicine | null>(null);
+  const [addMedIdemKey, setAddMedIdemKey] = useState('');
   const [form, setForm] = useState<MedicineFormState>(EMPTY_FORM);
   const [looseTablets, setLooseTablets] = useState(0);
   const [showCustomPrices, setShowCustomPrices] = useState(false);
@@ -153,7 +190,16 @@ export function InventoryPage({
 
   const [deletingMed, setDeletingMed] = useState<Medicine | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [archiving, setArchiving] = useState(false);
+  const [archiveReason, setArchiveReason] = useState('');
+  const [restoringId, setRestoringId] = useState<string | null>(null);
+  const [restoreError, setRestoreError] = useState('');
   const [deleteError, setDeleteError] = useState('');
+  const [deleteCheck, setDeleteCheck] = useState<{
+    loading: boolean;
+    allowed: boolean;
+    reason: string;
+  }>({ loading: false, allowed: false, reason: '' });
 
   // Quick Restock modal state
   const [restockMed, setRestockMed] = useState<Medicine | null>(null);
@@ -181,13 +227,138 @@ export function InventoryPage({
       if (e.key === 'Escape') {
         if (adjustMed && !adjustSaving) setAdjustMed(null);
         else if (restockMed && !restockSaving) setRestockMed(null);
-        else if (deletingMed && !deleting) setDeletingMed(null);
+        else if (deletingMed && !deleting && !archiving) setDeletingMed(null);
         else if (formOpen && !saving) setFormOpen(false);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [formOpen, deletingMed, restockMed, adjustMed, saving, deleting, restockSaving, adjustSaving]);
+  }, [formOpen, deletingMed, restockMed, adjustMed, saving, deleting, archiving, restockSaving, adjustSaving]);
+
+  useEffect(() => {
+    let active = true;
+    setBatchesLoading(true);
+    setBatchesError('');
+    loadMedicineBatches()
+      .then((rows) => {
+        if (!active) return;
+        setAllBatches(rows);
+        setBatchStatus('detected');
+        setBatchesError('');
+        setBatchesLoading(false);
+      })
+      .catch((err) => {
+        if (!active) return;
+        if (err instanceof BatchesNotMigratedError) {
+          setBatchStatus('missing');
+          setBatchesError('');
+        } else {
+          const message =
+            err instanceof Error && err.message.trim()
+              ? err.message
+              : 'Unable to load batch records.';
+          const classified = classifyBatchFoundationError({ message });
+          if (classified === 'missing') {
+            setBatchStatus('missing');
+            setBatchesError('');
+          } else {
+            setBatchStatus('unknown');
+            setBatchesError(message);
+          }
+        }
+        setAllBatches([]);
+        setBatchesLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [medicines, historyRefreshKey, batchesRetryTick]);
+
+  useEffect(() => {
+    if (!deletingMed) {
+      setDeleteCheck({ loading: false, allowed: false, reason: '' });
+      return;
+    }
+    if (!canAttemptPermanentDelete(batchStatus, deletingMed.stock_quantity)) {
+      setDeleteCheck({
+        loading: false,
+        allowed: false,
+        reason: getPermanentDeleteBlockedMessage(
+          batchStatus,
+          deletingMed.stock_quantity
+        ),
+      });
+      return;
+    }
+    let active = true;
+    setDeleteCheck({ loading: true, allowed: false, reason: '' });
+    checkMedicineDeleteEligibility(deletingMed.id)
+      .then((res) => {
+        if (!active) return;
+        setDeleteCheck({
+          loading: false,
+          allowed: res.allowed,
+          reason: res.reason,
+        });
+      })
+      .catch((err) => {
+        if (!active) return;
+        setDeleteCheck({
+          loading: false,
+          allowed: false,
+          reason:
+            err instanceof Error
+              ? err.message
+              : 'Could not verify medicine history before deletion.',
+        });
+      });
+    return () => {
+      active = false;
+    };
+  }, [deletingMed, batchStatus]);
+
+  const batchesByMedicineId = useMemo(() => {
+    const map = new Map<string, MedicineBatch[]>();
+    for (const batch of allBatches) {
+      const list = map.get(batch.medicine_id) ?? [];
+      list.push(batch);
+      map.set(batch.medicine_id, list);
+    }
+    return map;
+  }, [allBatches]);
+
+  const getBatchesForMedicine = (med: Medicine): MedicineBatch[] => {
+    if (!batchesFallback) {
+      return batchesByMedicineId.get(med.id) ?? [];
+    }
+    return [
+      {
+        id: `fallback-${med.id}`,
+        user_id: '',
+        medicine_id: med.id,
+        batch_number: med.batch_number || 'OPENING-BATCH',
+        expiry_date: med.expiry_date,
+        quantity_received: med.stock_quantity,
+        quantity_remaining: med.stock_quantity,
+        unit_cost: med.cost_price,
+        selling_price: med.selling_price,
+        supplier_id: med.supplier_id,
+        supplier_name: med.supplier_name,
+        is_opening_balance: true,
+        created_at: med.created_at,
+        updated_at: med.updated_at,
+      },
+    ];
+  };
+
+  const toggleExpandBatches = (medicineId: string) => {
+    setExpandedBatchIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(medicineId)) next.delete(medicineId);
+      else next.add(medicineId);
+      return next;
+    });
+  };
 
   const formatStockDisplay = (med: Medicine, bulkConfig: BreakBulkConfig | null) => {
     if (!bulkConfig) return String(med.stock_quantity);
@@ -213,18 +384,30 @@ export function InventoryPage({
     onAlertFilterChange(next);
   };
 
+  const activeMedicines = useMemo(
+    () => medicines.filter((m) => !m.is_archived),
+    [medicines]
+  );
+
   const counts = useMemo(() => {
     return {
-      expired: medicines.filter((m) => getExpiryStatus(m.expiry_date) === 'expired').length,
-      expiring: medicines.filter((m) => getExpiryStatus(m.expiry_date) === 'expiring').length,
-      lowStock: medicines.filter((m) => isLowStock(m.stock_quantity)).length,
-      outOfStock: medicines.filter((m) => m.stock_quantity <= 0).length,
+      active: activeMedicines.length,
+      archived: medicines.length - activeMedicines.length,
+      expired: activeMedicines.filter((m) => getExpiryStatus(m.expiry_date) === 'expired').length,
+      expiring: activeMedicines.filter((m) => getExpiryStatus(m.expiry_date) === 'expiring').length,
+      lowStock: activeMedicines.filter((m) => isLowStock(m.stock_quantity)).length,
+      outOfStock: activeMedicines.filter((m) => m.stock_quantity <= 0).length,
     };
-  }, [medicines]);
+  }, [activeMedicines, medicines.length]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return medicines.filter((med) => {
+      if (alertFilter === 'archived') {
+        if (!med.is_archived) return false;
+      } else if (med.is_archived) {
+        return false;
+      }
       if (categoryFilter !== 'All' && med.category !== categoryFilter) {
         return false;
       }
@@ -249,6 +432,7 @@ export function InventoryPage({
 
   const openAddModal = () => {
     setEditingMed(null);
+    setAddMedIdemKey(createMovementIdempotencyKey('create_med'));
     setForm(EMPTY_FORM);
     setLooseTablets(0);
     setShowCustomPrices(false);
@@ -418,6 +602,7 @@ export function InventoryPage({
 
   const handleSave = async (e: FormEvent) => {
     e.preventDefault();
+    if (saving) return;
     setFormError('');
 
     if (!form.name.trim()) return setFormError('Medicine Name is required.');
@@ -488,6 +673,7 @@ export function InventoryPage({
       ? suppliers.find((s) => s.id === form.supplier_id)
       : undefined;
 
+    const lockBatchFields = shouldLockBatchFields(Boolean(editingMed), batchStatus);
     setSaving(true);
     try {
       const payload = {
@@ -506,12 +692,16 @@ export function InventoryPage({
         requires_prescription: form.requires_prescription,
       };
       const saved = editingMed
-        ? await updateMedicine(editingMed.id, {
-            ...payload,
-            // Preserve current stock during metadata edit; record stock changes atomically below.
-            stock_quantity: editingMed.stock_quantity,
-          })
-        : await addMedicine(payload);
+        ? await updateMedicine(
+            editingMed.id,
+            {
+              ...payload,
+              // Preserve current stock during metadata edit; record stock changes atomically below.
+              stock_quantity: editingMed.stock_quantity,
+            },
+            { lockBatchFields }
+          )
+        : await addMedicine(payload, addMedIdemKey || createMovementIdempotencyKey('create_med'));
 
       if (editingMed && stockQty !== editingMed.stock_quantity) {
         const delta = stockQty - editingMed.stock_quantity;
@@ -538,29 +728,100 @@ export function InventoryPage({
         removeBreakBulkConfig(saved.id);
       }
 
+      const wasEditing = Boolean(editingMed);
+      const stockChanged = Boolean(editingMed && stockQty !== editingMed.stock_quantity);
+
       setFormOpen(false);
+      setAddMedIdemKey('');
       setHistoryRefreshKey((k) => k + 1);
       await onRefresh();
+
+      if (wasEditing) {
+        notify.success(
+          'Medicine updated successfully!',
+          stockChanged
+            ? `${saved.name} details and stock (${stockQty}) updated.`
+            : `${saved.name} details have been updated.`
+        );
+      } else {
+        notify.success(
+          'Medicine added successfully!',
+          `${saved.name} (Batch ${saved.batch_number}) saved with opening stock ${saved.stock_quantity}.`
+        );
+      }
     } catch (err) {
-      setFormError(err instanceof Error ? err.message : 'Unable to save medicine.');
+      const classified = notify.notifyError(
+        editingMed ? 'Update medicine' : 'Add medicine',
+        err
+      );
+      setFormError(classified.message);
     } finally {
       setSaving(false);
     }
   };
 
   const handleConfirmDelete = async () => {
-    if (!deletingMed) return;
+    if (!deletingMed || deleting || archiving) return;
+    const targetName = deletingMed.name;
     setDeleting(true);
     setDeleteError('');
     try {
       await deleteMedicine(deletingMed.id);
       removeBreakBulkConfig(deletingMed.id);
       setDeletingMed(null);
+      setArchiveReason('');
       await onRefresh();
+      notify.success(
+        'Medicine deleted successfully!',
+        `${targetName} was permanently removed.`
+      );
     } catch (err) {
-      setDeleteError(err instanceof Error ? err.message : 'Unable to delete medicine.');
+      const classified = notify.notifyError('Delete medicine', err);
+      setDeleteError(classified.message);
     } finally {
       setDeleting(false);
+    }
+  };
+
+  const handleConfirmArchive = async () => {
+    if (!deletingMed || archiving || deleting) return;
+    const targetName = deletingMed.name;
+    setArchiving(true);
+    setDeleteError('');
+    try {
+      await archiveMedicine(deletingMed.id, archiveReason);
+      setDeletingMed(null);
+      setArchiveReason('');
+      await onRefresh();
+      notify.success(
+        'Medicine archived successfully!',
+        `${targetName} is hidden from POS while sales and stock history remain intact.`
+      );
+    } catch (err) {
+      const classified = notify.notifyError('Archive medicine', err);
+      setDeleteError(classified.message);
+    } finally {
+      setArchiving(false);
+    }
+  };
+
+  const handleRestoreMedicine = async (med: Medicine) => {
+    if (restoringId) return;
+    setRestoringId(med.id);
+    setRestoreError('');
+    try {
+      await restoreMedicine(med.id);
+      setHistoryRefreshKey((k) => k + 1);
+      await onRefresh();
+      notify.success(
+        'Medicine restored successfully!',
+        `${med.name} is active and available in POS again.`
+      );
+    } catch (err) {
+      const classified = notify.notifyError('Restore medicine', err);
+      setRestoreError(classified.message);
+    } finally {
+      setRestoringId(null);
     }
   };
 
@@ -591,7 +852,7 @@ export function InventoryPage({
   };
 
   const lowStockBySupplier = useMemo(() => {
-    const lowItems = medicines.filter((m) => isLowStock(m.stock_quantity));
+    const lowItems = activeMedicines.filter((m) => isLowStock(m.stock_quantity));
     const groups = new Map<string, { supplier: Supplier; items: Medicine[] }>();
     const unassigned: Medicine[] = [];
 
@@ -610,7 +871,7 @@ export function InventoryPage({
       groups: Array.from(groups.values()),
       unassigned,
     };
-  }, [medicines, suppliers]);
+  }, [activeMedicines, suppliers]);
 
   const openRestockModal = (med: Medicine) => {
     setRestockMed(med);
@@ -644,14 +905,15 @@ export function InventoryPage({
     try {
       const sale = await loadSaleById(saleId);
       if (!sale) {
-        setReceiptLoadError('The related sale receipt could not be found.');
+        const msg = 'The related sale receipt could not be found.';
+        setReceiptLoadError(msg);
+        notify.warning('Receipt not found', msg);
         return;
       }
       setReceiptSale(sale);
     } catch (err) {
-      setReceiptLoadError(
-        err instanceof Error ? err.message : 'Could not open the related receipt.'
-      );
+      const classified = notify.notifyError('Open receipt', err);
+      setReceiptLoadError(classified.message);
     }
   };
 
@@ -665,7 +927,7 @@ export function InventoryPage({
 
   const handleConfirmAdjust = async (e: FormEvent) => {
     e.preventDefault();
-    if (!adjustMed) return;
+    if (!adjustMed || adjustSaving) return;
     setAdjustError('');
 
     const qtyNum = Number(adjustQty);
@@ -685,9 +947,10 @@ export function InventoryPage({
       return setAdjustError('Please provide a reason for this stock movement.');
     }
 
+    const targetName = adjustMed.name;
     setAdjustSaving(true);
     try {
-      await adjustMedicineStock({
+      const result = await adjustMedicineStock({
         medicineId: adjustMed.id,
         movementType: adjustType,
         quantityChange: delta,
@@ -698,8 +961,21 @@ export function InventoryPage({
       setAdjustMed(null);
       setHistoryRefreshKey((k) => k + 1);
       await onRefresh();
+      if (result.duplicate) {
+        notify.info(
+          'Stock adjustment already recorded',
+          `${targetName} adjustment was already saved earlier.`
+        );
+      } else {
+        const deltaLabel = delta > 0 ? `+${delta}` : `${delta}`;
+        notify.success(
+          'Stock adjusted successfully!',
+          `${targetName} (${deltaLabel}) — new stock: ${result.stockQuantity}.`
+        );
+      }
     } catch (err) {
-      setAdjustError(err instanceof Error ? err.message : 'Unable to adjust stock.');
+      const classified = notify.notifyError('Stock adjustment', err);
+      setAdjustError(classified.message);
     } finally {
       setAdjustSaving(false);
     }
@@ -715,7 +991,7 @@ export function InventoryPage({
 
   const handleConfirmRestock = async (e: FormEvent) => {
     e.preventDefault();
-    if (!restockMed) return;
+    if (!restockMed || restockSaving) return;
     setRestockError('');
 
     const qtyNum = Number(restockQty);
@@ -733,24 +1009,41 @@ export function InventoryPage({
       return setRestockError('Expiry Date is required.');
     }
 
+    const targetName = restockMed.name;
+    const cleanBatch = restockBatch.trim();
+    const isNewBatch =
+      cleanBatch !== restockMed.batch_number || restockExpiry !== restockMed.expiry_date;
+
     setRestockSaving(true);
     try {
       const added = qtyNum * (restockBulkConfig ? restockBulkConfig.tabletsInPack : 1);
-      await adjustMedicineStock({
+      const result = await adjustMedicineStock({
         medicineId: restockMed.id,
         movementType: 'stock_received',
         quantityChange: added,
         reason: 'Quick Restock',
         notes: restockBulkConfig ? `${qtyNum} pack(s) received` : `${added} unit(s) received`,
-        newBatchNumber: restockBatch.trim(),
+        newBatchNumber: cleanBatch,
         newExpiryDate: restockExpiry,
         idempotencyKey: restockIdemKey || createMovementIdempotencyKey('restock'),
       });
       setRestockMed(null);
       setHistoryRefreshKey((k) => k + 1);
       await onRefresh();
+      if (result.duplicate) {
+        notify.info(
+          'Restock already recorded',
+          `${targetName} restock was already saved earlier.`
+        );
+      } else {
+        notify.success(
+          isNewBatch ? 'Batch restocked successfully!' : 'Stock restocked successfully!',
+          `Added +${added} to ${targetName} (Batch ${cleanBatch}) — new stock: ${result.stockQuantity}.`
+        );
+      }
     } catch (err) {
-      setRestockError(err instanceof Error ? err.message : 'Unable to update stock.');
+      const classified = notify.notifyError('Quick restock', err);
+      setRestockError(classified.message);
     } finally {
       setRestockSaving(false);
     }
@@ -830,6 +1123,45 @@ export function InventoryPage({
         </div>
       )}
 
+      {restoreError && (
+        <div
+          role="alert"
+          className="flex items-center justify-between gap-2 rounded-2xl border border-red-200 bg-red-50 px-4 py-3 text-sm font-bold text-red-700 dark:border-red-800/70 dark:bg-red-950/55 dark:text-red-300"
+        >
+          <span>{restoreError}</span>
+          <button
+            type="button"
+            onClick={() => setRestoreError('')}
+            className="rounded-lg p-1 hover:bg-red-100 dark:hover:bg-red-900/50"
+            aria-label="Dismiss restore error"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      )}
+
+      {activeTab === 'medicines' && !batchesLoading && batchesError && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm font-semibold text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/50 dark:text-amber-200"
+        >
+          <span className="flex items-center gap-2">
+            <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+            <span>
+              Could not load batch records ({batchesError}). Batch-protected actions remain safely locked until batch status is confirmed.
+            </span>
+          </span>
+          <button
+            type="button"
+            onClick={retryLoadBatches}
+            className="inline-flex min-h-9 items-center gap-1.5 rounded-xl bg-white px-3 py-1.5 text-xs font-extrabold text-amber-900 ring-1 ring-amber-300 transition hover:bg-amber-100 dark:bg-slate-900 dark:text-amber-200 dark:ring-amber-700 dark:hover:bg-amber-950"
+          >
+            <RotateCcw className="h-3.5 w-3.5" />
+            Retry
+          </button>
+        </div>
+      )}
+
       {activeTab === 'history' ? (
         <StockHistoryView
           profile={profile}
@@ -874,7 +1206,7 @@ export function InventoryPage({
             </div>
           </div>
           <p className="mt-2.5 text-3xl font-extrabold tracking-tight text-slate-950 tabular-nums dark:text-slate-100">
-            {medicines.length}
+            {counts.active}
           </p>
           <div className="mt-2 flex w-full items-center justify-between gap-2">
             <span className="truncate text-xs font-medium text-slate-500 dark:text-slate-400">
@@ -1114,7 +1446,7 @@ export function InventoryPage({
               value={categoryFilter}
               onChange={(e) => setCategoryFilter(e.target.value)}
               aria-label="Filter by category"
-              className="h-12 flex-1 rounded-2xl border border-slate-200 bg-slate-50 px-3.5 text-sm font-bold text-slate-800 outline-none transition focus:border-teal-600 focus:bg-white focus:ring-2 focus:ring-teal-200 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:focus:border-teal-500 dark:focus:ring-teal-950 md:w-48 md:flex-none"
+              className="h-12 flex-1 rounded-2xl border border-slate-200 bg-slate-50 px-3.5 text-sm font-bold text-slate-800 outline-none transition focus:border-teal-600 focus:bg-white focus:ring-2 focus:ring-teal-200 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:focus:border-teal-500 dark:focus:bg-slate-800 dark:focus:ring-teal-900 md:w-48 md:flex-none"
             >
               <option value="All">All Categories</option>
               {MEDICINE_CATEGORIES.map((cat) => (
@@ -1162,14 +1494,36 @@ export function InventoryPage({
 
         {/* Active Result Bar */}
         <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-2.5 text-xs font-semibold text-slate-500 dark:border-slate-800 dark:text-slate-400">
-          <span>
-            Showing{' '}
-            <span className="font-extrabold text-slate-800 dark:text-slate-200">
-              {filtered.length}
-            </span>{' '}
-            of {medicines.length}{' '}
-            {medicines.length === 1 ? 'medicine' : 'medicines'}
-          </span>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <span>
+              Showing{' '}
+              <span className="font-extrabold text-slate-800 dark:text-slate-200">
+                {filtered.length}
+              </span>{' '}
+              of {alertFilter === 'archived' ? counts.archived : counts.active}{' '}
+              {alertFilter === 'archived' ? 'archived' : 'active'}{' '}
+              {(alertFilter === 'archived' ? counts.archived : counts.active) === 1
+                ? 'medicine'
+                : 'medicines'}
+            </span>
+            {(counts.archived > 0 || alertFilter === 'archived') && (
+              <button
+                type="button"
+                onClick={() =>
+                  setFilter(alertFilter === 'archived' ? 'all' : 'archived')
+                }
+                aria-pressed={alertFilter === 'archived'}
+                className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-bold transition ${
+                  alertFilter === 'archived'
+                    ? 'bg-slate-800 text-white dark:bg-slate-200 dark:text-slate-900'
+                    : 'bg-slate-100 text-slate-700 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700'
+                }`}
+              >
+                <Archive className="h-3 w-3" />
+                Archived ({counts.archived})
+              </button>
+            )}
+          </div>
           {hasActiveFilters && (
             <button
               type="button"
@@ -1293,15 +1647,17 @@ export function InventoryPage({
                       const expiryStatus = getExpiryStatus(med.expiry_date);
                       const low = isLowStock(med.stock_quantity);
                       const bulkConfig = getBreakBulkConfig(med.id);
+                      const medBatches = getBatchesForMedicine(med);
+                      const batchesExpanded = expandedBatchIds.has(med.id);
                       return (
-                        <tr
-                          key={med.id}
-                          className={`transition hover:bg-slate-50/90 dark:hover:bg-slate-800/50 ${
-                            expiryStatus === 'expired'
-                              ? 'bg-red-50/35 dark:bg-red-950/20'
-                              : ''
-                          }`}
-                        >
+                        <Fragment key={med.id}>
+                          <tr
+                            className={`transition hover:bg-slate-50/90 dark:hover:bg-slate-800/50 ${
+                              expiryStatus === 'expired'
+                                ? 'bg-red-50/35 dark:bg-red-950/20'
+                                : ''
+                            }`}
+                          >
                           <td className="px-5 py-4">
                             <p className="font-extrabold text-slate-900 dark:text-slate-100">
                               {med.name}
@@ -1363,7 +1719,15 @@ export function InventoryPage({
                           </td>
                           <td className="px-5 py-4">
                             <div className="flex items-center justify-end gap-1.5">
-                              {expiryStatus === 'expired' ? (
+                              {med.is_archived ? (
+                                <span
+                                  className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-slate-300 bg-slate-100 px-3 text-xs font-extrabold text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                                  title="Archived — hidden from POS"
+                                >
+                                  <Archive className="h-3.5 w-3.5" />
+                                  Archived
+                                </span>
+                              ) : expiryStatus === 'expired' ? (
                                 <button
                                   type="button"
                                   onClick={() => onSellMedicine(med)}
@@ -1439,19 +1803,77 @@ export function InventoryPage({
                               </button>
                               <button
                                 type="button"
-                                onClick={() => {
-                                  setDeleteError('');
-                                  setDeletingMed(med);
-                                }}
-                                className="flex h-10 w-10 items-center justify-center rounded-xl border border-red-200 bg-red-50 text-red-600 transition hover:bg-red-100 dark:border-red-800/70 dark:bg-red-950/50 dark:text-red-400 dark:hover:bg-red-950/80"
-                                aria-label={`Delete ${med.name}`}
-                                title="Delete"
+                                onClick={() => toggleExpandBatches(med.id)}
+                                aria-expanded={batchesExpanded}
+                                className="flex h-10 items-center gap-1 rounded-xl border border-teal-200 bg-teal-50 px-2.5 text-xs font-bold text-teal-800 transition hover:bg-teal-100 dark:border-teal-800/70 dark:bg-teal-950/60 dark:text-teal-300"
+                                title={
+                                  batchesError
+                                    ? 'Batch records unavailable — click to retry'
+                                    : 'View batches'
+                                }
                               >
-                                <Trash2 className="h-4 w-4" />
+                                <Layers className="h-3.5 w-3.5" />
+                                <span>
+                                  {batchesLoading
+                                    ? '…'
+                                    : batchesError
+                                      ? '!'
+                                      : medBatches.length}
+                                </span>
+                                {batchesExpanded ? (
+                                  <ChevronUp className="h-3.5 w-3.5" />
+                                ) : (
+                                  <ChevronDown className="h-3.5 w-3.5" />
+                                )}
                               </button>
+                              {med.is_archived ? (
+                                <button
+                                  type="button"
+                                  disabled={restoringId === med.id}
+                                  onClick={() => void handleRestoreMedicine(med)}
+                                  className="flex h-10 items-center gap-1 rounded-xl border border-teal-200 bg-teal-50 px-2.5 text-xs font-bold text-teal-800 transition hover:bg-teal-100 disabled:opacity-60 dark:border-teal-800/70 dark:bg-teal-950/60 dark:text-teal-300"
+                                  title="Restore to active inventory"
+                                >
+                                  {restoringId === med.id ? (
+                                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                  ) : (
+                                    <ArchiveRestore className="h-3.5 w-3.5" />
+                                  )}
+                                  Restore
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setDeleteError('');
+                                    setArchiveReason('');
+                                    setDeletingMed(med);
+                                  }}
+                                  className="flex h-10 w-10 items-center justify-center rounded-xl border border-amber-200 bg-amber-50 text-amber-700 transition hover:bg-amber-100 dark:border-amber-800/70 dark:bg-amber-950/50 dark:text-amber-300 dark:hover:bg-amber-950/80"
+                                  aria-label={`Archive or remove ${med.name}`}
+                                  title="Archive or remove"
+                                >
+                                  <Archive className="h-4 w-4" />
+                                </button>
+                              )}
                             </div>
                           </td>
                         </tr>
+                        {batchesExpanded && (
+                          <tr className="bg-slate-50/60 dark:bg-slate-900/60">
+                            <td colSpan={7} className="px-5 py-3">
+                              <MedicineBatchesPanel
+                                medicine={med}
+                                batches={medBatches}
+                                usingFallback={batchesFallback}
+                                loading={batchesLoading}
+                                error={batchesError}
+                                onRetry={retryLoadBatches}
+                              />
+                            </td>
+                          </tr>
+                        )}
+                        </Fragment>
                       );
                     })}
                   </tbody>
@@ -1621,9 +2043,65 @@ export function InventoryPage({
                       </div>
                     </div>
 
+                    {/* Expandable Batches Viewer */}
+                    {(() => {
+                      const medBatches = getBatchesForMedicine(med);
+                      const batchesExpanded = expandedBatchIds.has(med.id);
+                      const totalBatchQty = medBatches.reduce(
+                        (sum, b) => sum + b.quantity_remaining,
+                        0
+                      );
+                      return (
+                        <div className="mt-2.5 space-y-2">
+                          <button
+                            type="button"
+                            onClick={() => toggleExpandBatches(med.id)}
+                            aria-expanded={batchesExpanded}
+                            className="flex min-h-10 w-full items-center justify-between rounded-2xl border border-teal-200/80 bg-teal-50/50 px-3.5 py-2 text-xs font-extrabold text-teal-800 transition hover:bg-teal-50 dark:border-teal-800/70 dark:bg-teal-950/35 dark:text-teal-300 dark:hover:bg-teal-950/60"
+                          >
+                            <span className="inline-flex items-center gap-1.5">
+                              <Layers className="h-3.5 w-3.5" />
+                              {batchesLoading
+                                ? 'Batches (Loading...)'
+                                : batchesError
+                                  ? 'Batches (Unavailable)'
+                                  : `Batches (${medBatches.length})`}
+                            </span>
+                            <span className="inline-flex items-center gap-1.5 tabular-nums">
+                              {!batchesLoading && !batchesError && (
+                                <span className="font-semibold text-teal-700/90 dark:text-teal-300/80">
+                                  Total: {totalBatchQty}
+                                </span>
+                              )}
+                              {batchesExpanded ? (
+                                <ChevronUp className="h-4 w-4" />
+                              ) : (
+                                <ChevronDown className="h-4 w-4" />
+                              )}
+                            </span>
+                          </button>
+                          {batchesExpanded && (
+                            <MedicineBatchesPanel
+                              medicine={med}
+                              batches={medBatches}
+                              usingFallback={batchesFallback}
+                              loading={batchesLoading}
+                              error={batchesError}
+                              onRetry={retryLoadBatches}
+                            />
+                          )}
+                        </div>
+                      );
+                    })()}
+
                     {/* Bottom Actions */}
                     <div className="mt-auto space-y-2 pt-4">
-                      {expiryStatus === 'expired' ? (
+                      {med.is_archived ? (
+                        <div className="flex min-h-12 w-full items-center justify-center gap-2 rounded-2xl border border-slate-300 bg-slate-100 px-4 text-sm font-extrabold text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                          <Archive className="h-4 w-4" />
+                          Archived — Hidden from POS
+                        </div>
+                      ) : expiryStatus === 'expired' ? (
                         <button
                           type="button"
                           onClick={() => onSellMedicine(med)}
@@ -1717,17 +2195,34 @@ export function InventoryPage({
                           <Pencil className="h-4 w-4" />
                           Edit
                         </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setDeleteError('');
-                            setDeletingMed(med);
-                          }}
-                          className="flex min-h-11 items-center justify-center gap-1.5 rounded-2xl border border-red-200/80 bg-red-50 px-2.5 text-xs font-bold text-red-700 transition hover:bg-red-100 dark:border-red-800/70 dark:bg-red-950/50 dark:text-red-300 dark:hover:bg-red-950/80 sm:text-sm"
-                        >
-                          <Trash2 className="h-4 w-4" />
-                          Delete
-                        </button>
+                        {med.is_archived ? (
+                          <button
+                            type="button"
+                            disabled={restoringId === med.id}
+                            onClick={() => void handleRestoreMedicine(med)}
+                            className="flex min-h-11 items-center justify-center gap-1.5 rounded-2xl border border-teal-200 bg-teal-50 px-2.5 text-xs font-bold text-teal-800 transition hover:bg-teal-100 disabled:opacity-60 dark:border-teal-800/70 dark:bg-teal-950/60 dark:text-teal-300 sm:text-sm"
+                          >
+                            {restoringId === med.id ? (
+                              <Loader2 className="h-4 w-4 animate-spin" />
+                            ) : (
+                              <ArchiveRestore className="h-4 w-4" />
+                            )}
+                            Restore
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setDeleteError('');
+                              setArchiveReason('');
+                              setDeletingMed(med);
+                            }}
+                            className="flex min-h-11 items-center justify-center gap-1.5 rounded-2xl border border-amber-200/80 bg-amber-50 px-2.5 text-xs font-bold text-amber-800 transition hover:bg-amber-100 dark:border-amber-800/70 dark:bg-amber-950/50 dark:text-amber-300 dark:hover:bg-amber-950/80 sm:text-sm"
+                          >
+                            <Archive className="h-4 w-4" />
+                            Archive
+                          </button>
+                        )}
                       </div>
                     </div>
                   </div>
@@ -2101,36 +2596,69 @@ export function InventoryPage({
                   </>
                 )}
 
-                <div>
-                  <label className="mb-1 block text-sm font-bold text-slate-700 dark:text-slate-300">
-                    Batch Number *
-                  </label>
-                  <input
-                    type="text"
-                    value={form.batch_number}
-                    onChange={(e) =>
-                      setForm({ ...form, batch_number: e.target.value })
-                    }
-                    placeholder="e.g. BN-PX401"
-                    className="h-12 w-full rounded-xl border border-slate-300 bg-slate-50 px-3.5 text-base text-slate-900 outline-none focus:border-teal-600 focus:bg-white focus:ring-2 focus:ring-teal-200 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:focus:border-teal-500 dark:focus:bg-slate-800 dark:focus:ring-teal-900"
-                    required
-                  />
-                </div>
+                {(() => {
+                  const lockBatchFields = shouldLockBatchFields(
+                    Boolean(editingMed),
+                    batchStatus
+                  );
+                  const batchInputClass = lockBatchFields
+                    ? 'h-12 w-full cursor-not-allowed rounded-xl border border-slate-200 bg-slate-100 px-3.5 text-base text-slate-500 outline-none dark:border-slate-700/80 dark:bg-slate-800/60 dark:text-slate-400'
+                    : 'h-12 w-full rounded-xl border border-slate-300 bg-slate-50 px-3.5 text-base text-slate-900 outline-none focus:border-teal-600 focus:bg-white focus:ring-2 focus:ring-teal-200 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:focus:border-teal-500 dark:focus:bg-slate-800 dark:focus:ring-teal-900';
+                  return (
+                    <>
+                      <div>
+                        <label className="mb-1 block text-sm font-bold text-slate-700 dark:text-slate-300">
+                          Batch Number *
+                        </label>
+                        <input
+                          type="text"
+                          value={form.batch_number}
+                          readOnly={lockBatchFields}
+                          aria-readonly={lockBatchFields}
+                          onChange={(e) => {
+                            if (lockBatchFields) return;
+                            setForm({ ...form, batch_number: e.target.value });
+                          }}
+                          placeholder="e.g. BN-PX401"
+                          className={batchInputClass}
+                          required
+                        />
+                      </div>
 
-                <div>
-                  <label className="mb-1 block text-sm font-bold text-slate-700 dark:text-slate-300">
-                    Expiry Date *
-                  </label>
-                  <input
-                    type="date"
-                    value={form.expiry_date}
-                    onChange={(e) =>
-                      setForm({ ...form, expiry_date: e.target.value })
-                    }
-                    className="h-12 w-full rounded-xl border border-slate-300 bg-slate-50 px-3.5 text-base text-slate-900 outline-none focus:border-teal-600 focus:bg-white focus:ring-2 focus:ring-teal-200 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:focus:border-teal-500 dark:focus:bg-slate-800 dark:focus:ring-teal-900"
-                    required
-                  />
-                </div>
+                      <div>
+                        <label className="mb-1 block text-sm font-bold text-slate-700 dark:text-slate-300">
+                          Expiry Date *
+                        </label>
+                        <input
+                          type="date"
+                          value={form.expiry_date}
+                          readOnly={lockBatchFields}
+                          aria-readonly={lockBatchFields}
+                          onChange={(e) => {
+                            if (lockBatchFields) return;
+                            setForm({ ...form, expiry_date: e.target.value });
+                          }}
+                          className={batchInputClass}
+                          required
+                        />
+                      </div>
+
+                      {lockBatchFields && (
+                        <p className="sm:col-span-2 -mt-1 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-600 dark:border-slate-700 dark:bg-slate-800/70 dark:text-slate-300">
+                          {batchStatus === 'detected' ? (
+                            <>
+                              Batch number and expiry date are read-only because this medicine is tracked by batch. To add a new batch or expiry date, use <span className="font-bold text-teal-700 dark:text-teal-300">Restock</span>.
+                            </>
+                          ) : (
+                            <>
+                              Batch number and expiry date are locked while batch status is being verified. To add a new batch or expiry date, use <span className="font-bold text-teal-700 dark:text-teal-300">Restock</span> or refresh and try again.
+                            </>
+                          )}
+                        </p>
+                      )}
+                    </>
+                  );
+                })()}
 
                 <div className="sm:col-span-2">
                   <label className="mb-1 block text-sm font-bold text-slate-700 dark:text-slate-300">
@@ -2306,7 +2834,7 @@ export function InventoryPage({
                     if (restockError) setRestockError('');
                   }}
                   placeholder={restockBulkConfig ? 'e.g. 5' : 'e.g. 20'}
-                  className="h-13 w-full rounded-2xl border border-slate-300 bg-slate-50 px-4 text-lg font-extrabold text-slate-900 outline-none focus:border-teal-600 focus:bg-white focus:ring-2 focus:ring-teal-200 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:focus:border-teal-500 dark:focus:ring-teal-900"
+                  className="h-13 w-full rounded-2xl border border-slate-300 bg-slate-50 px-4 text-lg font-extrabold text-slate-900 outline-none transition focus:border-teal-600 focus:bg-white focus:ring-2 focus:ring-teal-200 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:focus:border-teal-500 dark:focus:bg-slate-800 dark:focus:ring-teal-900"
                   autoFocus
                   required
                 />
@@ -2347,7 +2875,7 @@ export function InventoryPage({
                     type="text"
                     value={restockBatch}
                     onChange={(e) => setRestockBatch(e.target.value)}
-                    className="h-11 w-full rounded-xl border border-slate-300 bg-slate-50 px-3 text-sm font-semibold text-slate-900 outline-none focus:border-teal-600 focus:bg-white focus:ring-2 focus:ring-teal-200 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                    className="h-11 w-full rounded-xl border border-slate-300 bg-slate-50 px-3 text-sm font-semibold text-slate-900 outline-none transition focus:border-teal-600 focus:bg-white focus:ring-2 focus:ring-teal-200 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:focus:border-teal-500 dark:focus:bg-slate-800 dark:focus:ring-teal-900"
                     required
                   />
                 </div>
@@ -2363,7 +2891,7 @@ export function InventoryPage({
                     type="date"
                     value={restockExpiry}
                     onChange={(e) => setRestockExpiry(e.target.value)}
-                    className="h-11 w-full rounded-xl border border-slate-300 bg-slate-50 px-3 text-sm font-semibold text-slate-900 outline-none focus:border-teal-600 focus:bg-white focus:ring-2 focus:ring-teal-200 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                    className="h-11 w-full rounded-xl border border-slate-300 bg-slate-50 px-3 text-sm font-semibold text-slate-900 outline-none transition focus:border-teal-600 focus:bg-white focus:ring-2 focus:ring-teal-200 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:focus:border-teal-500 dark:focus:bg-slate-800 dark:focus:ring-teal-900"
                     required
                   />
                 </div>
@@ -2466,7 +2994,7 @@ export function InventoryPage({
                     }
                     setAdjustError('');
                   }}
-                  className="h-12 w-full rounded-xl border border-slate-300 bg-slate-50 px-3.5 text-sm font-bold text-slate-900 outline-none focus:border-teal-600 focus:bg-white dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                  className="h-12 w-full rounded-xl border border-slate-300 bg-slate-50 px-3.5 text-sm font-bold text-slate-900 outline-none transition focus:border-teal-600 focus:bg-white focus:ring-2 focus:ring-teal-200 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:focus:border-teal-500 dark:focus:bg-slate-800 dark:focus:ring-teal-900"
                 >
                   <option value="manual_adjustment">Manual Stock Adjustment</option>
                   <option value="damaged">Damaged Stock (Remove)</option>
@@ -2521,7 +3049,7 @@ export function InventoryPage({
                     if (adjustError) setAdjustError('');
                   }}
                   placeholder="e.g. 5"
-                  className="h-12 w-full rounded-xl border border-slate-300 bg-slate-50 px-3.5 text-lg font-extrabold text-slate-900 outline-none focus:border-teal-600 focus:bg-white dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                  className="h-12 w-full rounded-xl border border-slate-300 bg-slate-50 px-3.5 text-lg font-extrabold text-slate-900 outline-none transition focus:border-teal-600 focus:bg-white focus:ring-2 focus:ring-teal-200 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:focus:border-teal-500 dark:focus:bg-slate-800 dark:focus:ring-teal-900"
                   required
                 />
               </div>
@@ -2559,7 +3087,7 @@ export function InventoryPage({
                     if (adjustError) setAdjustError('');
                   }}
                   placeholder="e.g. Shelf count correction, broken bottle"
-                  className="h-11 w-full rounded-xl border border-slate-300 bg-slate-50 px-3 text-sm font-medium text-slate-900 outline-none focus:border-teal-600 focus:bg-white dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                  className="h-11 w-full rounded-xl border border-slate-300 bg-slate-50 px-3 text-sm font-medium text-slate-900 outline-none transition focus:border-teal-600 focus:bg-white focus:ring-2 focus:ring-teal-200 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:focus:border-teal-500 dark:focus:bg-slate-800 dark:focus:ring-teal-900"
                   aria-required="true"
                   required
                 />
@@ -2578,7 +3106,7 @@ export function InventoryPage({
                   value={adjustNotes}
                   onChange={(e) => setAdjustNotes(e.target.value)}
                   placeholder="Optional reference or details"
-                  className="h-11 w-full rounded-xl border border-slate-300 bg-slate-50 px-3 text-sm font-medium text-slate-900 outline-none focus:border-teal-600 focus:bg-white dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                  className="h-11 w-full rounded-xl border border-slate-300 bg-slate-50 px-3 text-sm font-medium text-slate-900 outline-none transition focus:border-teal-600 focus:bg-white focus:ring-2 focus:ring-teal-200 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:focus:border-teal-500 dark:focus:bg-slate-800 dark:focus:ring-teal-900"
                 />
               </div>
 
@@ -2621,7 +3149,7 @@ export function InventoryPage({
         />
       )}
 
-      {/* DELETE CONFIRMATION MODAL */}
+      {/* ARCHIVE / DELETE CONFIRMATION MODAL */}
       {deletingMed && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4 backdrop-blur-xs"
@@ -2629,39 +3157,71 @@ export function InventoryPage({
           aria-modal="true"
         >
           <div className="w-full max-w-sm rounded-3xl bg-white p-6 text-center shadow-2xl dark:border dark:border-slate-700 dark:bg-slate-900">
-            <div className="mx-auto mb-3 flex h-14 w-14 items-center justify-center rounded-full bg-red-100 text-red-600 dark:bg-red-950/70 dark:text-red-400">
-              <Trash2 className="h-7 w-7" />
+            <div className="mx-auto mb-3 flex h-14 w-14 items-center justify-center rounded-full bg-amber-100 text-amber-700 dark:bg-amber-950/70 dark:text-amber-300">
+              <Archive className="h-7 w-7" />
             </div>
             <h2 className="text-xl font-extrabold text-slate-900 dark:text-slate-100">
-              Delete Medicine?
+              Archive Medicine?
             </h2>
             <p className="mt-2 text-sm text-slate-600 dark:text-slate-400">
-              Remove <span className="font-bold text-slate-900 dark:text-slate-100">{deletingMed.name}</span>{' '}
-              (Batch {deletingMed.batch_number}) from your inventory?
+              Hide <span className="font-bold text-slate-900 dark:text-slate-100">{deletingMed.name}</span>{' '}
+              (Batch {deletingMed.batch_number}) from POS while keeping all sales, receipts, batches, and stock history intact. You can restore it anytime.
             </p>
+            <input
+              type="text"
+              value={archiveReason}
+              onChange={(e) => setArchiveReason(e.target.value)}
+              placeholder="Reason (optional, e.g. Discontinued)"
+              className="mt-3 h-11 w-full rounded-xl border border-slate-300 bg-slate-50 px-3 text-sm text-slate-900 outline-none transition focus:border-teal-600 focus:bg-white focus:ring-2 focus:ring-teal-200 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:focus:border-teal-500 dark:focus:bg-slate-800 dark:focus:ring-teal-900"
+            />
             {deleteError && (
-              <div className="mt-3 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs font-bold text-red-700 dark:border-red-800/70 dark:bg-red-950/60 dark:text-red-300">
+              <div className="mt-3 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-left text-xs font-bold text-red-700 dark:border-red-800/70 dark:bg-red-950/60 dark:text-red-300">
                 {deleteError}
               </div>
             )}
             <div className="mt-5 grid grid-cols-2 gap-2.5">
               <button
                 type="button"
+                disabled={archiving || deleting}
                 onClick={() => setDeletingMed(null)}
-                className="min-h-12 rounded-2xl border border-slate-300 bg-white font-bold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                className="min-h-12 rounded-2xl border border-slate-300 bg-white font-bold text-slate-700 hover:bg-slate-50 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
               >
                 Cancel
               </button>
               <button
                 type="button"
-                disabled={deleting}
-                onClick={() => void handleConfirmDelete()}
-                className="flex min-h-12 items-center justify-center gap-2 rounded-2xl bg-red-600 font-extrabold text-white hover:bg-red-700 disabled:opacity-60"
+                disabled={archiving || deleting}
+                onClick={() => void handleConfirmArchive()}
+                className="flex min-h-12 items-center justify-center gap-2 rounded-2xl bg-teal-700 font-extrabold text-white hover:bg-teal-800 disabled:opacity-60 dark:bg-teal-600 dark:hover:bg-teal-500"
               >
-                {deleting && <Loader2 className="h-4 w-4 animate-spin" />}
-                Delete
+                {archiving && <Loader2 className="h-4 w-4 animate-spin" />}
+                Archive
               </button>
             </div>
+            <button
+              type="button"
+              disabled={
+                archiving ||
+                deleting ||
+                deleteCheck.loading ||
+                !deleteCheck.allowed ||
+                !canAttemptPermanentDelete(batchStatus, deletingMed.stock_quantity)
+              }
+              onClick={() => void handleConfirmDelete()}
+              className="mt-3 inline-flex items-center justify-center gap-1.5 text-xs font-bold text-red-600 underline-offset-2 hover:underline disabled:cursor-not-allowed disabled:no-underline disabled:opacity-50 dark:text-red-400"
+            >
+              {deleting || deleteCheck.loading ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Trash2 className="h-3.5 w-3.5" />
+              )}
+              Delete permanently (only if unused 0-stock)
+            </button>
+            {!deleteCheck.loading && !deleteCheck.allowed && deleteCheck.reason && (
+              <p className="mt-1.5 text-[11px] font-medium leading-snug text-slate-500 dark:text-slate-400">
+                {deleteCheck.reason}
+              </p>
+            )}
           </div>
         </div>
       )}

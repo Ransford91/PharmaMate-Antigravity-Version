@@ -2,6 +2,7 @@ import {
   type AuthUser,
   type CartItem,
   type Medicine,
+  type MedicineBatch,
   type Patient,
   type PaymentMethod,
   type PharmacyProfile,
@@ -11,6 +12,13 @@ import {
   type StockMovementType,
   type Supplier,
 } from '../types';
+import {
+  buildMedicineUpdatePayload,
+  classifyBatchFoundationError,
+  getPermanentDeleteBlockedMessage,
+  type BatchFoundationStatus,
+  type MedicineUpdateOptions,
+} from './batchFoundation';
 import { generateReceiptNumber, getExpiryStatus } from './format';
 import { createSeedDatabase, type LocalDatabase } from './localSeed';
 import { isSupabaseConfigured, supabase } from './supabase';
@@ -223,6 +231,7 @@ export async function loadWorkspaceData(userId: string): Promise<PharmacyWorkspa
         strength: row.strength ?? '',
         batch_number: row.batch_number,
         expiry_date: row.expiry_date,
+        batch_id: row.batch_id ?? null,
         dosage_instruction: row.dosage_instruction ?? '',
         quantity: Number(row.quantity),
         unit_price: Number(row.unit_price),
@@ -269,6 +278,9 @@ export async function loadWorkspaceData(userId: string): Promise<PharmacyWorkspa
       supplier_id: row.supplier_id,
       supplier_name: row.supplier_name ?? '',
       requires_prescription: Boolean(row.requires_prescription),
+      is_archived: Boolean(row.is_archived),
+      archived_at: row.archived_at ?? null,
+      archived_reason: row.archived_reason ?? '',
       created_at: row.created_at,
       updated_at: row.updated_at,
     }));
@@ -359,56 +371,201 @@ export async function savePharmacyProfile(
 
 export type MedicineInput = Omit<Medicine, 'id' | 'created_at' | 'updated_at'>;
 
-export async function addMedicine(input: MedicineInput): Promise<Medicine> {
+export async function addMedicine(
+  input: MedicineInput,
+  idempotencyKey?: string
+): Promise<Medicine> {
+  const cleanName = input.name.trim();
+  const cleanGeneric = input.generic_name.trim();
+  const cleanBrand = input.brand.trim();
+  const cleanStrength = input.strength.trim();
+  const cleanBatch = input.batch_number.trim();
+  const cleanSupplierName = input.supplier_name.trim();
+
+  if (!cleanName) throw new Error('Medicine Name is required.');
+  if (!cleanGeneric) throw new Error('Generic Name is required.');
+  if (!cleanBatch) throw new Error('Batch Number is required.');
+  if (!input.expiry_date) throw new Error('Expiry Date is required.');
+  if (!Number.isFinite(input.selling_price) || input.selling_price < 0) {
+    throw new Error('Selling price must be 0 or more.');
+  }
+  if (!Number.isFinite(input.cost_price) || input.cost_price < 0) {
+    throw new Error('Cost price must be 0 or more.');
+  }
+  if (!Number.isInteger(input.stock_quantity) || input.stock_quantity < 0) {
+    throw new Error('Opening stock quantity must be a whole number of 0 or more.');
+  }
+
+  const cleanKey = idempotencyKey?.trim() || createMovementIdempotencyKey('create_med');
+  if (cleanKey.length < 8 || cleanKey.length > 128) {
+    throw new Error('Idempotency key must be between 8 and 128 characters.');
+  }
+  if (/[\s\x00-\x1f\x7f]/.test(cleanKey) || /:part:\d+$/.test(cleanKey)) {
+    throw new Error('Invalid idempotency key format.');
+  }
+
   if (isSupabaseConfigured && supabase) {
-    const { data, error } = await supabase
-      .from('medicines')
-      .insert({
-        name: input.name.trim(),
-        generic_name: input.generic_name.trim(),
-        brand: input.brand.trim(),
-        category: input.category,
-        strength: input.strength.trim(),
-        selling_price: input.selling_price,
-        cost_price: input.cost_price,
-        stock_quantity: input.stock_quantity,
-        batch_number: input.batch_number.trim(),
-        expiry_date: input.expiry_date,
-        supplier_id: input.supplier_id,
-        supplier_name: input.supplier_name.trim(),
-        requires_prescription: input.requires_prescription,
-      })
-      .select('*')
-      .single();
-    if (error) throw new Error(error.message);
+    const { data: rpcData, error: rpcError } = await supabase.rpc(
+      'create_medicine_with_opening_stock',
+      {
+        p_name: cleanName,
+        p_generic_name: cleanGeneric,
+        p_brand: cleanBrand,
+        p_category: input.category,
+        p_strength: cleanStrength,
+        p_selling_price: input.selling_price,
+        p_cost_price: input.cost_price,
+        p_initial_stock: input.stock_quantity,
+        p_batch_number: cleanBatch,
+        p_expiry_date: input.expiry_date,
+        p_supplier_id: input.supplier_id,
+        p_supplier_name: cleanSupplierName,
+        p_requires_prescription: input.requires_prescription,
+        p_idempotency_key: cleanKey,
+      }
+    );
+
+    if (rpcError) {
+      if (
+        isRpcUnavailableOrSchemaCacheError(
+          rpcError,
+          'create_medicine_with_opening_stock'
+        )
+      ) {
+        throw new Error(
+          'Medicine creation was not completed through the protected RPC (create_medicine_with_opening_stock) because it is unavailable or the database API schema cache is out of date. No medicine was saved. Please refresh the page and try again after the database API schema cache is updated.'
+        );
+      }
+      throw new Error(rpcError.message);
+    }
+
+    if (!rpcData || typeof rpcData !== 'object') {
+      throw new Error('Medicine creation did not return the saved medicine record.');
+    }
+    const row = rpcData as Record<string, unknown>;
     return {
-      ...data,
-      selling_price: Number(data.selling_price),
-      cost_price: Number(data.cost_price),
-      stock_quantity: Number(data.stock_quantity),
-      requires_prescription: Boolean(data.requires_prescription),
+      id: String(row.id),
+      name: String(row.name),
+      generic_name: String(row.generic_name ?? ''),
+      brand: String(row.brand ?? ''),
+      category: row.category as Medicine['category'],
+      strength: String(row.strength ?? ''),
+      selling_price: Number(row.selling_price),
+      cost_price: Number(row.cost_price ?? 0),
+      stock_quantity: Number(row.stock_quantity),
+      batch_number: String(row.batch_number ?? ''),
+      expiry_date: String(row.expiry_date ?? ''),
+      supplier_id: (row.supplier_id as string | null) ?? null,
+      supplier_name: String(row.supplier_name ?? ''),
+      requires_prescription: Boolean(row.requires_prescription),
+      is_archived: Boolean(row.is_archived),
+      archived_at: (row.archived_at as string | null) ?? null,
+      archived_reason: String(row.archived_reason ?? ''),
+      created_at: String(row.created_at),
+      updated_at: row.updated_at ? String(row.updated_at) : undefined,
     };
   }
 
   const db = readLocalDb();
+  db.medicine_batches = db.medicine_batches ?? [];
+  const normText = (v: string | null | undefined) => (v ?? '').trim().toLowerCase();
+  const normPrice = (v: number) => Number(v.toFixed(2));
+  const localReqSnapshotsKey = 'pharmamate_local_med_create_snapshots_v1';
+  let snapshots: Array<Record<string, unknown>> = [];
+  try {
+    const rawSnap = localStorage.getItem(localReqSnapshotsKey);
+    if (rawSnap) snapshots = JSON.parse(rawSnap) as Array<Record<string, unknown>>;
+  } catch {
+    snapshots = [];
+  }
+  const existingSnap = snapshots.find((s) => s.idempotency_key === cleanKey);
+  if (existingSnap) {
+    const matches =
+      normText(existingSnap.req_name as string) === normText(cleanName) &&
+      normText(existingSnap.req_generic_name as string) === normText(cleanGeneric) &&
+      normText(existingSnap.req_brand as string) === normText(cleanBrand) &&
+      existingSnap.req_category === input.category &&
+      normText(existingSnap.req_strength as string) === normText(cleanStrength) &&
+      normPrice(Number(existingSnap.req_selling_price)) === normPrice(input.selling_price) &&
+      normPrice(Number(existingSnap.req_cost_price)) === normPrice(input.cost_price) &&
+      Number(existingSnap.req_initial_stock) === input.stock_quantity &&
+      normText(existingSnap.req_batch_number as string) === normText(cleanBatch) &&
+      existingSnap.req_expiry_date === input.expiry_date &&
+      ((existingSnap.req_supplier_id as string | null) ?? null) === (input.supplier_id ?? null) &&
+      normText(existingSnap.req_supplier_name as string) === normText(cleanSupplierName) &&
+      Boolean(existingSnap.req_requires_prescription) === Boolean(input.requires_prescription);
+    if (!matches) {
+      throw new Error('Idempotency key was already used with different medicine details.');
+    }
+    const existingMed = db.medicines.find((m) => m.id === existingSnap.medicine_id);
+    if (!existingMed) {
+      throw new Error('Idempotency key conflict: original medicine record no longer exists.');
+    }
+    return existingMed;
+  }
+
+  const createdAt = new Date().toISOString();
   const created: Medicine = {
     ...input,
     id: randomId('med'),
-    name: input.name.trim(),
-    generic_name: input.generic_name.trim(),
-    brand: input.brand.trim(),
-    strength: input.strength.trim(),
-    batch_number: input.batch_number.trim(),
-    supplier_name: input.supplier_name.trim(),
-    created_at: new Date().toISOString(),
+    name: cleanName,
+    generic_name: cleanGeneric,
+    brand: cleanBrand,
+    strength: cleanStrength,
+    batch_number: cleanBatch,
+    supplier_name: cleanSupplierName,
+    is_archived: false,
+    archived_at: null,
+    archived_reason: '',
+    created_at: createdAt,
   };
   db.medicines.push(created);
+
+  const openingBatch: MedicineBatch = {
+    id: randomId('bat'),
+    user_id: 'local-pharmacist-1',
+    medicine_id: created.id,
+    batch_number: cleanBatch || 'OPENING-BATCH',
+    expiry_date: created.expiry_date,
+    quantity_received: created.stock_quantity,
+    quantity_remaining: created.stock_quantity,
+    unit_cost: created.cost_price,
+    selling_price: created.selling_price,
+    supplier_id: created.supplier_id,
+    supplier_name: created.supplier_name,
+    is_opening_balance: true,
+    idempotency_key: `opening_batch:${created.id}`,
+    created_at: createdAt,
+    updated_at: createdAt,
+  };
+  db.medicine_batches.push(openingBatch);
+  snapshots.push({
+    idempotency_key: cleanKey,
+    medicine_id: created.id,
+    req_name: cleanName,
+    req_generic_name: cleanGeneric,
+    req_brand: cleanBrand,
+    req_category: input.category,
+    req_strength: cleanStrength,
+    req_selling_price: normPrice(input.selling_price),
+    req_cost_price: normPrice(input.cost_price),
+    req_initial_stock: input.stock_quantity,
+    req_batch_number: cleanBatch,
+    req_expiry_date: input.expiry_date,
+    req_supplier_id: input.supplier_id ?? null,
+    req_supplier_name: cleanSupplierName,
+    req_requires_prescription: Boolean(input.requires_prescription),
+    created_at: createdAt,
+  });
+  localStorage.setItem(localReqSnapshotsKey, JSON.stringify(snapshots));
+
   if (created.stock_quantity > 0) {
     db.stock_movements = db.stock_movements ?? [];
     db.stock_movements.unshift({
       id: randomId('sm'),
       user_id: 'local-pharmacist-1',
       medicine_id: created.id,
+      batch_id: openingBatch.id,
       medicine_name: created.name,
       batch_number: created.batch_number,
       expiry_date: created.expiry_date,
@@ -421,32 +578,23 @@ export async function addMedicine(input: MedicineInput): Promise<Medicine> {
       reason: 'Opening stock for new batch',
       notes: '',
       idempotency_key: `initial_stock:${created.id}`,
-      created_at: created.created_at,
+      created_at: createdAt,
     });
   }
   writeLocalDb(db);
   return created;
 }
 
-export async function updateMedicine(id: string, input: MedicineInput): Promise<Medicine> {
+export async function updateMedicine(
+  id: string,
+  input: MedicineInput,
+  options: MedicineUpdateOptions = {}
+): Promise<Medicine> {
   if (isSupabaseConfigured && supabase) {
+    const updatePayload = buildMedicineUpdatePayload(input, options);
     const { data, error } = await supabase
       .from('medicines')
-      .update({
-        name: input.name.trim(),
-        generic_name: input.generic_name.trim(),
-        brand: input.brand.trim(),
-        category: input.category,
-        strength: input.strength.trim(),
-        selling_price: input.selling_price,
-        cost_price: input.cost_price,
-        stock_quantity: input.stock_quantity,
-        batch_number: input.batch_number.trim(),
-        expiry_date: input.expiry_date,
-        supplier_id: input.supplier_id,
-        supplier_name: input.supplier_name.trim(),
-        requires_prescription: input.requires_prescription,
-      })
+      .update(updatePayload)
       .eq('id', id)
       .select('*')
       .single();
@@ -463,14 +611,20 @@ export async function updateMedicine(id: string, input: MedicineInput): Promise<
   const db = readLocalDb();
   const idx = db.medicines.findIndex((m) => m.id === id);
   if (idx === -1) throw new Error('Medicine not found');
+  const existing = db.medicines[idx];
   const updated: Medicine = {
-    ...db.medicines[idx],
+    ...existing,
     ...input,
     name: input.name.trim(),
     generic_name: input.generic_name.trim(),
     brand: input.brand.trim(),
     strength: input.strength.trim(),
-    batch_number: input.batch_number.trim(),
+    // Preserve aggregate stock on metadata edits; stock changes go through adjustMedicineStock.
+    stock_quantity: existing.stock_quantity,
+    batch_number: options.lockBatchFields
+      ? existing.batch_number
+      : input.batch_number.trim(),
+    expiry_date: options.lockBatchFields ? existing.expiry_date : input.expiry_date,
     supplier_name: input.supplier_name.trim(),
     updated_at: new Date().toISOString(),
   };
@@ -479,8 +633,161 @@ export async function updateMedicine(id: string, input: MedicineInput): Promise<
   return updated;
 }
 
-export async function deleteMedicine(id: string): Promise<void> {
+export interface MedicineDeleteEligibility {
+  allowed: boolean;
+  status: BatchFoundationStatus;
+  reason: string;
+}
+
+export async function detectBatchFoundation(): Promise<BatchFoundationStatus> {
+  if (!isSupabaseConfigured || !supabase) return 'detected';
+  try {
+    const { error } = await supabase.from('medicine_batches').select('id').limit(1);
+    if (!error) return 'detected';
+    return classifyBatchFoundationError(error);
+  } catch {
+    return 'unknown';
+  }
+}
+
+export async function checkMedicineDeleteEligibility(
+  id: string
+): Promise<MedicineDeleteEligibility> {
   if (isSupabaseConfigured && supabase) {
+    const status = await detectBatchFoundation();
+    if (status !== 'detected') {
+      return {
+        allowed: false,
+        status,
+        reason: getPermanentDeleteBlockedMessage(status, 0),
+      };
+    }
+
+    let medRes: { data: { stock_quantity?: number | string } | null; error: { message?: string } | null };
+    try {
+      medRes = await supabase
+        .from('medicines')
+        .select('stock_quantity')
+        .eq('id', id)
+        .maybeSingle();
+    } catch (err) {
+      return {
+        allowed: false,
+        status: 'detected',
+        reason: `Could not verify medicine history before deletion (${err instanceof Error ? err.message : 'network error'}). No records were changed.`,
+      };
+    }
+
+    if (medRes.error) {
+      return {
+        allowed: false,
+        status: 'detected',
+        reason: `Could not verify medicine history before deletion (${medRes.error.message || 'query error'}). No records were changed.`,
+      };
+    }
+    if (!medRes.data) {
+      return {
+        allowed: false,
+        status: 'detected',
+        reason: 'Medicine not found.',
+      };
+    }
+
+    const stockQty = Number(medRes.data.stock_quantity ?? 0);
+    if (stockQty > 0) {
+      return {
+        allowed: false,
+        status: 'detected',
+        reason: getPermanentDeleteBlockedMessage('detected', stockQty),
+      };
+    }
+
+    let saleRes: { data: unknown[] | null; error: { message?: string } | null };
+    let moveRes: { data: unknown[] | null; error: { message?: string } | null };
+    let batchRes: { data: unknown[] | null; error: { message?: string } | null };
+    try {
+      [saleRes, moveRes, batchRes] = await Promise.all([
+        supabase.from('sale_items').select('id').eq('medicine_id', id).limit(1),
+        supabase.from('stock_movements').select('id').eq('medicine_id', id).limit(1),
+        supabase
+          .from('medicine_batches')
+          .select('id')
+          .eq('medicine_id', id)
+          .or('is_opening_balance.eq.false,quantity_received.gt.0,quantity_remaining.gt.0')
+          .limit(1),
+      ]);
+    } catch (err) {
+      return {
+        allowed: false,
+        status: 'detected',
+        reason: `Could not verify medicine history before deletion (${err instanceof Error ? err.message : 'network error'}). No records were changed.`,
+      };
+    }
+
+    const checkErr = saleRes.error || moveRes.error || batchRes.error;
+    if (checkErr) {
+      return {
+        allowed: false,
+        status: 'detected',
+        reason: `Could not verify medicine history before deletion (${checkErr.message || 'query error'}). No records were changed.`,
+      };
+    }
+
+    if (
+      (saleRes.data ?? []).length > 0 ||
+      (moveRes.data ?? []).length > 0 ||
+      (batchRes.data ?? []).length > 0
+    ) {
+      return {
+        allowed: false,
+        status: 'detected',
+        reason:
+          'This medicine has stock or transaction history and cannot be permanently deleted. Archive it instead to hide it from POS while keeping all records intact.',
+      };
+    }
+
+    return { allowed: true, status: 'detected', reason: '' };
+  }
+
+  const db = readLocalDb();
+  const med = db.medicines.find((m) => m.id === id);
+  if (!med) {
+    return { allowed: false, status: 'detected', reason: 'Medicine not found.' };
+  }
+  const hasSales = db.sales.some((s) => s.items.some((i) => i.medicine_id === id));
+  const hasMovements = (db.stock_movements ?? []).some((m) => m.medicine_id === id);
+  const hasBatchHistory = (db.medicine_batches ?? []).some(
+    (b) =>
+      b.medicine_id === id &&
+      (!b.is_opening_balance || b.quantity_received > 0 || b.quantity_remaining > 0)
+  );
+  if (med.stock_quantity > 0) {
+    return {
+      allowed: false,
+      status: 'detected',
+      reason: getPermanentDeleteBlockedMessage('detected', med.stock_quantity),
+    };
+  }
+  if (hasSales || hasMovements || hasBatchHistory) {
+    return {
+      allowed: false,
+      status: 'detected',
+      reason:
+        'This medicine has stock or transaction history and cannot be permanently deleted. Archive it instead to hide it from POS while keeping all records intact.',
+    };
+  }
+  return { allowed: true, status: 'detected', reason: '' };
+}
+
+export async function deleteMedicine(id: string): Promise<void> {
+  const eligibility = await checkMedicineDeleteEligibility(id);
+  if (!eligibility.allowed) {
+    throw new Error(eligibility.reason);
+  }
+
+  if (isSupabaseConfigured && supabase) {
+    // Authoritative history protection is enforced server-side by
+    // private.prevent_medicine_delete_with_history() after V2.03.01.
     const { error } = await supabase.from('medicines').delete().eq('id', id);
     if (error) throw new Error(error.message);
     return;
@@ -488,6 +795,96 @@ export async function deleteMedicine(id: string): Promise<void> {
 
   const db = readLocalDb();
   db.medicines = db.medicines.filter((m) => m.id !== id);
+  db.medicine_batches = (db.medicine_batches ?? []).filter((b) => b.medicine_id !== id);
+  writeLocalDb(db);
+}
+
+function isRpcUnavailableOrSchemaCacheError(
+  error: { code?: string; message?: string },
+  rpcName: string
+): boolean {
+  const code = (error.code ?? '').toUpperCase();
+  const msg = (error.message ?? '').toLowerCase();
+  if (code === 'PGRST002' || code === 'PGRST202') return true;
+  const escaped = rpcName.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const mentionsExactRpc = new RegExp(`(?:^|[^a-z0-9_])${escaped}(?:$|[^a-z0-9_])`).test(
+    msg
+  );
+  if (!mentionsExactRpc) return false;
+  if (code === '42883') return true;
+  return (
+    msg.includes('schema cache') ||
+    msg.includes('could not find the function') ||
+    (msg.includes('function') && msg.includes('does not exist'))
+  );
+}
+
+function isMissingDbObjectError(
+  error: { code?: string; message?: string },
+  objectName: string
+): boolean {
+  const code = (error.code ?? '').toUpperCase();
+  if (code === 'PGRST202' || code === 'PGRST205' || code === '42883' || code === '42P01') {
+    return true;
+  }
+  const msg = (error.message ?? '').toLowerCase();
+  return (
+    msg.includes(objectName.toLowerCase()) &&
+    (msg.includes('does not exist') ||
+      msg.includes('could not find') ||
+      msg.includes('schema cache'))
+  );
+}
+
+export async function archiveMedicine(id: string, reason = ''): Promise<void> {
+  const cleanReason = reason.trim() || 'Archived by pharmacist';
+  if (isSupabaseConfigured && supabase) {
+    const { error } = await supabase.rpc('archive_medicine', {
+      p_medicine_id: id,
+      p_reason: cleanReason,
+    });
+    if (error) {
+      if (isMissingDbObjectError(error, 'archive_medicine')) {
+        throw new Error(
+          'Archiving requires the V2.03.01 database update to be applied first. No records were changed.'
+        );
+      }
+      throw new Error(error.message);
+    }
+    return;
+  }
+
+  const db = readLocalDb();
+  const med = db.medicines.find((m) => m.id === id);
+  if (!med) throw new Error('Medicine not found');
+  med.is_archived = true;
+  med.archived_at = med.archived_at ?? new Date().toISOString();
+  med.archived_reason = cleanReason;
+  writeLocalDb(db);
+}
+
+export async function restoreMedicine(id: string): Promise<void> {
+  if (isSupabaseConfigured && supabase) {
+    const { error } = await supabase.rpc('restore_medicine', {
+      p_medicine_id: id,
+    });
+    if (error) {
+      if (isMissingDbObjectError(error, 'restore_medicine')) {
+        throw new Error(
+          'Restoring requires the V2.03.01 database update to be applied first. No records were changed.'
+        );
+      }
+      throw new Error(error.message);
+    }
+    return;
+  }
+
+  const db = readLocalDb();
+  const med = db.medicines.find((m) => m.id === id);
+  if (!med) throw new Error('Medicine not found');
+  med.is_archived = false;
+  med.archived_at = null;
+  med.archived_reason = '';
   writeLocalDb(db);
 }
 
@@ -839,6 +1236,7 @@ export async function completeSale(payload: CheckoutPayload): Promise<Sale> {
         strength: row.strength ?? '',
         batch_number: row.batch_number,
         expiry_date: row.expiry_date,
+        batch_id: row.batch_id ?? null,
         dosage_instruction: row.dosage_instruction ?? '',
         quantity: Number(row.quantity),
         unit_price: Number(row.unit_price),
@@ -1092,6 +1490,10 @@ export async function adjustMedicineStock(
   const idempotencyKey =
     payload.idempotencyKey?.trim() || createMovementIdempotencyKey(payload.movementType);
 
+  if (/:part:\d+$/.test(idempotencyKey)) {
+    throw new Error('Invalid idempotency key format.');
+  }
+
   if (isSupabaseConfigured && supabase) {
     const { data, error } = await supabase.rpc('adjust_medicine_stock', {
       p_medicine_id: payload.medicineId,
@@ -1119,14 +1521,37 @@ export async function adjustMedicineStock(
   db.stock_movements = db.stock_movements ?? [];
   const existing = db.stock_movements.find((m) => m.idempotency_key === idempotencyKey);
   if (existing) {
+    const slices = db.stock_movements.filter(
+      (m) =>
+        m.idempotency_key === idempotencyKey ||
+        Boolean(m.idempotency_key?.startsWith(`${idempotencyKey}:part:`))
+    );
+    const totalChanged = slices.reduce((sum, s) => sum + s.quantity_changed, 0);
+    if (
+      existing.medicine_id !== payload.medicineId ||
+      existing.movement_type !== payload.movementType ||
+      totalChanged !== payload.quantityChange
+    ) {
+      throw new Error(
+        'Idempotency key was already used for a different medicine or stock operation.'
+      );
+    }
+    const finalSlice = [...slices].sort((a, b) => {
+      const idx = (k?: string | null) => {
+        if (!k || k === idempotencyKey) return 1;
+        const m = k.match(/:part:(\d+)$/);
+        return m ? Number(m[1]) : 1;
+      };
+      return idx(b.idempotency_key) - idx(a.idempotency_key);
+    })[0];
     const currentMed = db.medicines.find((m) => m.id === payload.medicineId);
     return {
       movementId: existing.id,
       medicineId: payload.medicineId,
-      stockQuantity: currentMed?.stock_quantity ?? existing.quantity_after,
+      stockQuantity: currentMed?.stock_quantity ?? finalSlice.quantity_after,
       quantityBefore: existing.quantity_before,
-      quantityChanged: existing.quantity_changed,
-      quantityAfter: existing.quantity_after,
+      quantityChanged: totalChanged,
+      quantityAfter: finalSlice.quantity_after,
       duplicate: true,
     };
   }
@@ -1201,6 +1626,7 @@ function mapStockMovementRow(row: any): StockMovement {
     id: row.id,
     user_id: row.user_id,
     medicine_id: row.medicine_id ?? null,
+    batch_id: row.batch_id ?? null,
     medicine_name: row.medicine_name ?? 'Unknown Medicine',
     batch_number: row.batch_number ?? '',
     expiry_date: row.expiry_date ?? null,
@@ -1254,6 +1680,7 @@ function mapSaleItemRow(row: any): SaleItem {
     strength: row.strength ?? '',
     batch_number: row.batch_number,
     expiry_date: row.expiry_date,
+    batch_id: row.batch_id ?? null,
     dosage_instruction: row.dosage_instruction ?? '',
     quantity: Number(row.quantity),
     unit_price: Number(row.unit_price),
@@ -1355,4 +1782,154 @@ export async function loadSaleById(saleId: string): Promise<Sale | null> {
 
   const db = readLocalDb();
   return db.sales.find((s) => s.id === saleId) ?? null;
+}
+
+/**
+ * Loads sales and their embedded sale_items for a specific UTC ISO time window
+ * (typically a single local business day) without N+1 queries or unrelated history.
+ */
+export async function loadSalesForDateRange(
+  startIso: string,
+  endIso: string
+): Promise<Sale[]> {
+  if (isSupabaseConfigured && supabase) {
+    const client = supabase;
+    const rows = await fetchAllPages((from, to) =>
+      client
+        .from('sales')
+        .select('*, sale_items(*)')
+        .gte('created_at', startIso)
+        .lte('created_at', endIso)
+        .order('created_at', { ascending: false })
+        .order('id', { ascending: true })
+        .range(from, to)
+    );
+
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    return rows.map((row: any) => {
+      const itemsBySaleId = new Map<string, SaleItem[]>();
+      const embedded = Array.isArray(row.sale_items) ? row.sale_items : [];
+      itemsBySaleId.set(row.id, embedded.map(mapSaleItemRow));
+      return mapSaleRow(row, itemsBySaleId);
+    });
+  }
+
+  const db = readLocalDb();
+  const startMs = new Date(startIso).getTime();
+  const endMs = new Date(endIso).getTime();
+  return db.sales
+    .filter((s) => {
+      const ts = new Date(s.created_at).getTime();
+      return !Number.isNaN(ts) && ts >= startMs && ts <= endMs;
+    })
+    .sort((a, b) => b.created_at.localeCompare(a.created_at));
+}
+
+// ---------------------------------------------------------------------------
+// MEDICINE BATCHES (READ-ONLY VIEWER — V2.03.01)
+// ---------------------------------------------------------------------------
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function mapMedicineBatchRow(row: any): MedicineBatch {
+  return {
+    id: row.id,
+    user_id: row.user_id,
+    medicine_id: row.medicine_id,
+    batch_number: row.batch_number ?? '',
+    expiry_date: row.expiry_date,
+    quantity_received: Number(row.quantity_received ?? 0),
+    quantity_remaining: Number(row.quantity_remaining ?? 0),
+    unit_cost: Number(row.unit_cost ?? 0),
+    selling_price: Number(row.selling_price ?? 0),
+    supplier_id: row.supplier_id ?? null,
+    supplier_name: row.supplier_name ?? '',
+    is_opening_balance: Boolean(row.is_opening_balance),
+    idempotency_key: row.idempotency_key ?? null,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+  };
+}
+
+export class BatchesNotMigratedError extends Error {
+  constructor(message = 'medicine_batches table is not available yet.') {
+    super(message);
+    this.name = 'BatchesNotMigratedError';
+  }
+}
+
+export async function loadMedicineBatches(
+  medicineId?: string
+): Promise<MedicineBatch[]> {
+  if (isSupabaseConfigured && supabase) {
+    const client = supabase;
+    const rows: unknown[] = [];
+    let from = 0;
+
+    while (true) {
+      const to = from + STOCK_MOVEMENT_PAGE_SIZE - 1;
+      let query = client
+        .from('medicine_batches')
+        .select('*')
+        .order('expiry_date', { ascending: true })
+        .order('created_at', { ascending: true })
+        .order('id', { ascending: true });
+
+      if (medicineId) {
+        query = query.eq('medicine_id', medicineId);
+      }
+
+      const { data, error } = await query.range(from, to);
+      if (error) {
+        if (classifyBatchFoundationError(error) === 'missing') {
+          throw new BatchesNotMigratedError(error.message);
+        }
+        throw new Error(error.message);
+      }
+      const batch = data ?? [];
+      rows.push(...batch);
+      if (batch.length < STOCK_MOVEMENT_PAGE_SIZE) break;
+      from += STOCK_MOVEMENT_PAGE_SIZE;
+    }
+
+    return rows.map(mapMedicineBatchRow);
+  }
+
+  const db = readLocalDb();
+  const stored = db.medicine_batches ?? [];
+  const filteredStored = medicineId
+    ? stored.filter((b) => b.medicine_id === medicineId)
+    : stored;
+
+  // For local preview compatibility, reflect each existing medicine as an
+  // opening batch when no stored batches exist for it yet (read-only view).
+  const coveredMedIds = new Set(filteredStored.map((b) => b.medicine_id));
+  const targetMeds = medicineId
+    ? db.medicines.filter((m) => m.id === medicineId)
+    : db.medicines;
+
+  const fallbackBatches: MedicineBatch[] = targetMeds
+    .filter((m) => !coveredMedIds.has(m.id))
+    .map((m) => ({
+      id: `local-opening-${m.id}`,
+      user_id: 'local-pharmacist-1',
+      medicine_id: m.id,
+      batch_number: m.batch_number || 'OPENING-BATCH',
+      expiry_date: m.expiry_date,
+      quantity_received: m.stock_quantity,
+      quantity_remaining: m.stock_quantity,
+      unit_cost: m.cost_price,
+      selling_price: m.selling_price,
+      supplier_id: m.supplier_id,
+      supplier_name: m.supplier_name,
+      is_opening_balance: true,
+      idempotency_key: `opening_batch:${m.id}`,
+      created_at: m.created_at,
+      updated_at: m.updated_at,
+    }));
+
+  return [...filteredStored, ...fallbackBatches].sort((a, b) => {
+    const expCmp = a.expiry_date.localeCompare(b.expiry_date);
+    if (expCmp !== 0) return expCmp;
+    return a.created_at.localeCompare(b.created_at);
+  });
 }

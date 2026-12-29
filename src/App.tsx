@@ -15,6 +15,7 @@ import {
   PublicOnlyRoute,
 } from './components/ProtectedRoute';
 import { AuthProvider, useAuth } from './context/AuthContext';
+import { useNotifications } from './context/NotificationContext';
 import { getExpiryStatus, isLowStock } from './lib/format';
 import { loadWorkspaceData, type PharmacyWorkspaceData } from './lib/store';
 import { AuthPage } from './pages/AuthPage';
@@ -35,10 +36,12 @@ const VALID_FILTERS = new Set<InventoryAlertFilter>([
   'expired',
   'expiring',
   'low-stock',
+  'archived',
 ]);
 
 function AuthenticatedShell() {
   const { user, signOut } = useAuth();
+  const notify = useNotifications();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
 
@@ -73,10 +76,15 @@ function AuthenticatedShell() {
   }, [userId, fetchWorkspace]);
 
   const handleSignOut = useCallback(async () => {
-    await signOut();
-    setWorkspace(null);
-    navigate('/login', { replace: true });
-  }, [signOut, navigate]);
+    try {
+      await signOut();
+      setWorkspace(null);
+      notify.info('Signed out', 'You have been logged out safely.');
+      navigate('/login', { replace: true });
+    } catch (err) {
+      notify.notifyError('Sign out', err);
+    }
+  }, [signOut, navigate, notify]);
 
   const handleProfileSaved = useCallback((updated: PharmacyProfile) => {
     setWorkspace((prev) => (prev ? { ...prev, profile: updated } : prev));
@@ -109,13 +117,17 @@ function AuthenticatedShell() {
     [setSearchParams]
   );
 
+  const activeMedicines = useMemo(
+    () => (workspace?.medicines ?? []).filter((m) => !m.is_archived),
+    [workspace]
+  );
+
   const alertCount = useMemo(() => {
-    if (!workspace) return 0;
-    return workspace.medicines.filter(
+    return activeMedicines.filter(
       (m) =>
         getExpiryStatus(m.expiry_date) !== 'ok' || isLowStock(m.stock_quantity)
     ).length;
-  }, [workspace]);
+  }, [activeMedicines]);
 
   if (!user) return null;
 
@@ -167,7 +179,7 @@ function AuthenticatedShell() {
           element={
             <PosPage
               profile={workspace.profile}
-              medicines={workspace.medicines}
+              medicines={activeMedicines}
               patients={workspace.patients}
               onSaleCompleted={async () => {
                 await handleRefresh();
@@ -180,7 +192,7 @@ function AuthenticatedShell() {
           element={
             <DashboardPage
               profile={workspace.profile}
-              medicines={workspace.medicines}
+              medicines={activeMedicines}
               sales={workspace.sales}
               onGoToPos={() => navigate('/pos')}
               onGoToInventory={handleGoToInventory}
@@ -222,7 +234,7 @@ function AuthenticatedShell() {
             <SuppliersPage
               profile={workspace.profile}
               suppliers={workspace.suppliers}
-              medicines={workspace.medicines}
+              medicines={activeMedicines}
               onRefresh={handleRefresh}
             />
           }

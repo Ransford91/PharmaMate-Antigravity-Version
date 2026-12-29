@@ -1,5 +1,6 @@
 import type {
   Medicine,
+  MedicineBatch,
   Patient,
   PharmacyProfile,
   Sale,
@@ -38,6 +39,7 @@ export interface LocalDatabase {
   patients: Patient[];
   sales: Sale[];
   stock_movements?: StockMovement[];
+  medicine_batches?: MedicineBatch[];
 }
 
 export function createSeedDatabase(): LocalDatabase {
