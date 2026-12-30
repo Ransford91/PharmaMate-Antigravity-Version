@@ -19,6 +19,12 @@ const sqlV20301Path = path.join(
   'PharmaMate_V2_03_01_batches.sql'
 );
 const sqlV20301 = fs.readFileSync(sqlV20301Path, 'utf8');
+const sqlV20302Path = path.join(
+  repoRoot,
+  'supabase',
+  'V2_03_02_checkout_payment_validation.sql'
+);
+const sqlV20302 = fs.readFileSync(sqlV20302Path, 'utf8');
 const sqlSchema = fs.readFileSync(
   path.join(repoRoot, 'supabase', 'schema.sql'),
   'utf8'
@@ -156,6 +162,7 @@ test('Runtime RPC calls from store.ts match SQL parameter names for all 7 public
     patientName: '',
     doctorName: '',
     paymentMethod: 'Cash',
+    amountPaid: 5.5,
   });
   await store.voidSale('sale-1', 'Mistake');
   await store.adjustMedicineStock({
@@ -165,14 +172,13 @@ test('Runtime RPC calls from store.ts match SQL parameter names for all 7 public
     reason: 'Restock',
     idempotencyKey: 'adj:parity-test-1',
   });
-  await store.recordPatientPayment('pat-1', 25);
+  await store.recordPatientPayment('pat-1', 25, 'repay:parity-test-1');
 
   const byRpc = new Map(mockState.rpcCalls.map((c) => [c.name, Object.keys(c.params)]));
   const v20301Rpcs = [
     'create_medicine_with_opening_stock',
     'archive_medicine',
     'restore_medicine',
-    'complete_sale',
     'void_sale',
     'adjust_medicine_stock',
   ];
@@ -184,12 +190,16 @@ test('Runtime RPC calls from store.ts match SQL parameter names for all 7 public
       `Runtime params for ${rpcName} must match V2.03.01 SQL`
     );
   }
-  assert.ok(byRpc.has('record_credit_payment'), 'Expected runtime call to record_credit_payment');
-  assert.deepEqual(
-    [...byRpc.get('record_credit_payment')].sort(),
-    [...extractRpcParamsFromSql(sqlSchema, 'record_credit_payment')].sort(),
-    'Runtime params for record_credit_payment must match schema.sql'
-  );
+  const v20302Rpcs = ['complete_sale', 'record_credit_payment'];
+  for (const rpcName of v20302Rpcs) {
+    assert.ok(byRpc.has(rpcName), `Expected runtime call to ${rpcName}`);
+    assert.deepEqual(
+      [...byRpc.get(rpcName)].sort(),
+      [...extractRpcParamsFromSql(sqlV20302, rpcName)].sort(),
+      `Runtime params for ${rpcName} must match V2.03.02 SQL`
+    );
+  }
+  assert.ok(sqlSchema.includes('complete_sale'));
 });
 
 // ---------------------------------------------------------------------------
@@ -705,13 +715,15 @@ test('archiveMedicine and restoreMedicine preserve RPC params and handle missing
   assert.equal(ws.medicines.find((m) => m.id === med.id).is_archived, false);
 });
 
-test('completeSale sends exact 6 params, retries only uq_sales_user_receipt_number, and maps batch_id', async () => {
+test('completeSale sends exact 8 V2.03.02 params, retries only uq_sales_user_receipt_number, and maps batch_id', async () => {
   const { completeSale } = await loadStore('supabase');
   const seenReceipts = [];
   mockState.rpcHandler = async (name, params) => {
     assert.equal(name, 'complete_sale');
     assert.deepEqual(Object.keys(params).sort(), [
+      'p_amount_paid',
       'p_doctor_name',
+      'p_idempotency_key',
       'p_items',
       'p_patient_id',
       'p_patient_name',
@@ -797,6 +809,7 @@ test('completeSale sends exact 6 params, retries only uq_sales_user_receipt_numb
     patientName: '',
     doctorName: '',
     paymentMethod: 'Cash',
+    amountPaid: 10,
   });
 
   assert.equal(seenReceipts.length, 2);
@@ -842,6 +855,7 @@ test('completeSale sends exact 6 params, retries only uq_sales_user_receipt_numb
         patientName: '',
         doctorName: '',
         paymentMethod: 'Cash',
+        amountPaid: 5,
       }),
     /some_other_uq/
   );

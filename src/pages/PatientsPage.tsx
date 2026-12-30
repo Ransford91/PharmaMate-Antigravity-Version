@@ -12,7 +12,13 @@ import {
 } from 'lucide-react';
 import { useNotifications } from '../context/NotificationContext';
 import { formatDateTime, formatGHS } from '../lib/format';
-import { addPatient, recordPatientPayment, updatePatient } from '../lib/store';
+import { parsePaymentAmount, roundCurrency } from '../lib/checkoutPayment';
+import {
+  addPatient,
+  createMovementIdempotencyKey,
+  recordPatientPayment,
+  updatePatient,
+} from '../lib/store';
 import type { Patient, Sale } from '../types';
 
 interface PatientsPageProps {
@@ -34,6 +40,7 @@ export function PatientsPage({ patients, sales, onRefresh }: PatientsPageProps) 
 
   const [payingPatient, setPayingPatient] = useState<Patient | null>(null);
   const [payAmount, setPayAmount] = useState('');
+  const [payIdemKey, setPayIdemKey] = useState('');
   const [payError, setPayError] = useState('');
 
   const owingPatients = useMemo(
@@ -103,7 +110,8 @@ export function PatientsPage({ patients, sales, onRefresh }: PatientsPageProps) 
 
   const openPayModal = (patient: Patient) => {
     setPayingPatient(patient);
-    setPayAmount(String(patient.amount_owed));
+    setPayAmount(patient.amount_owed.toFixed(2));
+    setPayIdemKey(createMovementIdempotencyKey('repay'));
     setPayError('');
   };
 
@@ -112,17 +120,27 @@ export function PatientsPage({ patients, sales, onRefresh }: PatientsPageProps) 
     if (!payingPatient || saving) return;
     setPayError('');
 
-    const amount = Number(payAmount);
-    if (!Number.isFinite(amount) || amount <= 0) {
-      return setPayError('Please enter a valid amount greater than 0.');
+    const amount = parsePaymentAmount(payAmount);
+    if (amount === null || amount <= 0) {
+      return setPayError('Please enter a valid amount greater than 0 (up to 2 decimal places).');
+    }
+    if (amount > roundCurrency(payingPatient.amount_owed)) {
+      return setPayError(
+        `Payment amount (${formatGHS(amount)}) cannot exceed outstanding balance (${formatGHS(payingPatient.amount_owed)}).`
+      );
     }
 
     const patientName = payingPatient.name;
     setSaving(true);
     try {
-      const remaining = await recordPatientPayment(payingPatient.id, amount);
+      const remaining = await recordPatientPayment(
+        payingPatient.id,
+        amount,
+        payIdemKey || createMovementIdempotencyKey('repay')
+      );
       setPayingPatient(null);
       setPayAmount('');
+      setPayIdemKey('');
       await onRefresh();
       notify.success(
         'Payment recorded successfully!',
@@ -435,13 +453,21 @@ export function PatientsPage({ patients, sales, onRefresh }: PatientsPageProps) 
                   max={payingPatient.amount_owed}
                   step="0.01"
                   value={payAmount}
-                  onChange={(e) => setPayAmount(e.target.value)}
+                  onChange={(e) => {
+                    setPayAmount(e.target.value);
+                    setPayIdemKey(createMovementIdempotencyKey('repay'));
+                    if (payError) setPayError('');
+                  }}
                   className="h-14 w-full rounded-2xl border border-slate-300 bg-slate-50 px-4 text-xl font-extrabold text-slate-900 outline-none focus:border-teal-600 focus:bg-white focus:ring-2 focus:ring-teal-200 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:focus:border-teal-500 dark:focus:bg-slate-800 dark:focus:ring-teal-900"
                   required
                 />
                 <button
                   type="button"
-                  onClick={() => setPayAmount(String(payingPatient.amount_owed))}
+                  onClick={() => {
+                    setPayAmount(payingPatient.amount_owed.toFixed(2));
+                    setPayIdemKey(createMovementIdempotencyKey('repay'));
+                    if (payError) setPayError('');
+                  }}
                   className="mt-2 rounded-xl bg-teal-50 px-3 py-1.5 text-xs font-bold text-teal-800 hover:bg-teal-100 dark:bg-teal-950/70 dark:text-teal-300 dark:hover:bg-teal-900/70"
                 >
                   Pay Full Amount ({formatGHS(payingPatient.amount_owed)})

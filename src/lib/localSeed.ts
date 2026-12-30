@@ -1,4 +1,5 @@
 import type {
+  CreditPayment,
   Medicine,
   MedicineBatch,
   Patient,
@@ -40,6 +41,7 @@ export interface LocalDatabase {
   sales: Sale[];
   stock_movements?: StockMovement[];
   medicine_batches?: MedicineBatch[];
+  credit_payments?: CreditPayment[];
 }
 
 export function createSeedDatabase(): LocalDatabase {

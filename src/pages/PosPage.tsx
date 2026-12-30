@@ -2,9 +2,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import {
   Search,
-  Plus,
-  Minus,
-  Trash2,
   ShieldAlert,
   ShoppingCart,
   CreditCard,
@@ -15,12 +12,12 @@ import {
   FileText,
   Loader2,
   AlertTriangle,
-  Clock,
   Phone,
   User,
   UserPlus,
 } from 'lucide-react';
 import { MedicineBadges } from '../components/MedicineBadges';
+import { PosCartItemRow } from '../components/PosCartItemRow';
 import { ReceiptModal } from '../components/ReceiptModal';
 import { SellUnitModal } from '../components/SellUnitModal';
 import { useNotifications } from '../context/NotificationContext';
@@ -37,9 +34,16 @@ import {
   getExpiryStatus,
   isLowStock,
 } from '../lib/format';
-import { addPatient, completeSale } from '../lib/store';
 import {
-  PAYMENT_METHODS,
+  roundCurrency,
+  validateCheckoutPayment,
+} from '../lib/checkoutPayment';
+import {
+  addPatient,
+  completeSale,
+  createMovementIdempotencyKey,
+} from '../lib/store';
+import {
   type CartItem,
   type Medicine,
   type Patient,
@@ -55,13 +59,12 @@ interface PosPageProps {
   onSaleCompleted: (sale: Sale) => Promise<void>;
 }
 
-const DOSAGE_PRESETS = [
-  '1 tab 3x daily',
-  '1 tab 2x daily',
-  '2 tabs 3x daily',
+const PRIMARY_PAYMENT_METHODS: PaymentMethod[] = [
+  'Cash',
+  'MTN MoMo',
+  'Telecel Cash',
 ];
-
-const QUICK_CASH_NOTES = [20, 50, 100, 200];
+const SECONDARY_PAYMENT_METHODS: PaymentMethod[] = ['Card', 'Credit'];
 
 export function PosPage({
   profile,
@@ -81,7 +84,9 @@ export function PosPage({
   const [newCustomerName, setNewCustomerName] = useState('');
   const [newCustomerPhone, setNewCustomerPhone] = useState('');
   const lastCreatedPatientRef = useRef<{ name: string; patient: Patient } | null>(null);
-  const [cashReceived, setCashReceived] = useState<string>('');
+  const [amountPaid, setAmountPaid] = useState<string>('');
+  const [amountTouched, setAmountTouched] = useState<boolean>(false);
+  const checkoutIdemKeyRef = useRef<string | null>(null);
   const [mobileTab, setMobileTab] = useState<'browse' | 'cart'>('browse');
 
   // Blocking expired warning modal
@@ -142,12 +147,32 @@ export function PosPage({
 
   const cartTotal = useMemo(
     () =>
-      cart.reduce(
-        (sum, item) => sum + (item.unit_price ?? item.medicine.selling_price) * item.quantity,
-        0
+      roundCurrency(
+        cart.reduce(
+          (sum, item) =>
+            sum + roundCurrency((item.unit_price ?? item.medicine.selling_price) * item.quantity),
+          0
+        )
       ),
     [cart]
   );
+
+  // Sync default amount paid when cart total or payment method changes (unless manually edited)
+  useEffect(() => {
+    if (cart.length === 0) {
+      setAmountPaid('');
+      setAmountTouched(false);
+      return;
+    }
+    if (!amountTouched) {
+      setAmountPaid(paymentMethod === 'Credit' ? '0.00' : cartTotal.toFixed(2));
+    }
+  }, [cart.length, cartTotal, paymentMethod, amountTouched]);
+
+  // Reset sale idempotency key whenever the sale payload inputs change
+  useEffect(() => {
+    checkoutIdemKeyRef.current = null;
+  }, [cart, paymentMethod, selectedPatientId, isAddingNewCustomer, newCustomerName, amountPaid]);
 
   const totalItemsInCart = useMemo(
     () => cart.reduce((sum, item) => sum + item.quantity, 0),
@@ -359,12 +384,36 @@ export function PosPage({
         (isAddingNewCustomer && typedNewName ? typedNewName : '') ||
         'Walk-in Customer';
 
+      const hasCreditCustomer = Boolean(
+        resolvedPatient || (isAddingNewCustomer && typedNewName)
+      );
+      const paymentCheck = validateCheckoutPayment({
+        totalPayable: cartTotal,
+        paymentMethod,
+        amountPaid,
+        hasCustomer: hasCreditCustomer,
+      });
+      if (!paymentCheck.valid || paymentCheck.normalizedAmountPaid === null) {
+        if (showRxModal) {
+          setRxError(paymentCheck.errorMessage);
+        } else {
+          setErrorMsg(paymentCheck.errorMessage);
+        }
+        return;
+      }
+
+      if (!checkoutIdemKeyRef.current) {
+        checkoutIdemKeyRef.current = createMovementIdempotencyKey('sale');
+      }
+
       const sale = await completeSale({
         cart,
         patientId: resolvedPatient?.id ?? null,
         patientName: resolvedPatientName,
         doctorName: doctorNameOverride?.trim() ?? '',
         paymentMethod,
+        amountPaid: paymentCheck.normalizedAmountPaid,
+        idempotencyKey: checkoutIdemKeyRef.current,
       });
 
       const tabletsSoldByMed = new Map<string, { name: string; stockBefore: number; sold: number }>();
@@ -395,15 +444,22 @@ export function PosPage({
       setNewCustomerName('');
       setNewCustomerPhone('');
       lastCreatedPatientRef.current = null;
+      checkoutIdemKeyRef.current = null;
       setPaymentMethod('Cash');
-      setCashReceived('');
+      setAmountPaid('');
+      setAmountTouched(false);
       setMobileTab('browse');
       setLowStockAfterSale(newlyLow);
       setCompletedSale(sale);
       await onSaleCompleted(sale);
+      const creditOutstanding = sale.is_credit
+        ? roundCurrency(Math.max(0, sale.total_amount - sale.credit_paid))
+        : 0;
       notify.success(
         'Sale completed successfully!',
-        `Receipt ${sale.receipt_number} • ${formatGHS(sale.total_amount)} (${sale.payment_method}).`
+        sale.is_credit
+          ? `Receipt ${sale.receipt_number} • Paid ${formatGHS(sale.credit_paid)}, Outstanding ${formatGHS(creditOutstanding)}.`
+          : `Receipt ${sale.receipt_number} • ${formatGHS(sale.total_amount)} (${sale.payment_method}).`
       );
     } catch (err) {
       const classified = notify.notifyError('Complete sale', err);
@@ -444,6 +500,11 @@ export function PosPage({
         setErrorMsg('Please type the new customer name or pick an existing one.');
         return;
       }
+    }
+
+    if (!paymentValidation.valid) {
+      setErrorMsg(paymentValidation.errorMessage);
+      return;
     }
 
     // Require prescription popup before checkout if ANY item requires prescription
@@ -504,31 +565,63 @@ export function PosPage({
     }
   };
 
-  const cashReceivedNum = cashReceived.trim() === '' ? null : Number(cashReceived);
-  const hasValidCash =
-    cashReceivedNum !== null && Number.isFinite(cashReceivedNum) && cashReceivedNum >= 0;
-  const cashDiff = hasValidCash ? Number((cashReceivedNum - cartTotal).toFixed(2)) : null;
   const needsCreditCustomer =
     paymentMethod === 'Credit' &&
     !selectedPatient &&
     !(isAddingNewCustomer && newCustomerName.trim().length > 0);
   const cartEmpty = cart.length === 0;
+  const paymentValidation = useMemo(
+    () =>
+      validateCheckoutPayment({
+        totalPayable: cartTotal,
+        paymentMethod,
+        amountPaid,
+        hasCustomer: !needsCreditCustomer,
+      }),
+    [cartTotal, paymentMethod, amountPaid, needsCreditCustomer]
+  );
+  const checkoutDisabled =
+    cartEmpty || submitting || !paymentValidation.valid || needsCreditCustomer;
+
+  const handleSelectPaymentMethod = (nextMethod: PaymentMethod) => {
+    setPaymentMethod(nextMethod);
+    setAmountTouched(false);
+    setErrorMsg('');
+    if (cart.length > 0) {
+      setAmountPaid(nextMethod === 'Credit' ? '0.00' : cartTotal.toFixed(2));
+    }
+    if (nextMethod === 'Credit' && patients.length === 0 && !selectedPatientId) {
+      setIsAddingNewCustomer(true);
+    }
+  };
 
   const cartPanel = (
-    <div className="flex flex-col overflow-hidden rounded-3xl border border-slate-200/90 bg-white shadow-sm dark:border-slate-800 dark:bg-slate-900 lg:sticky lg:top-6 lg:max-h-[calc(100vh-3rem)]">
-      {/* Compact Header */}
-      <div className="flex items-center justify-between border-b border-slate-100 px-4 py-3.5 dark:border-slate-800 sm:px-5">
-        <div className="flex items-center gap-2.5">
-          <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-teal-50 text-teal-700 ring-1 ring-teal-100 dark:bg-teal-950/70 dark:text-teal-300 dark:ring-teal-800/70">
-            <ShoppingCart className="h-5 w-5" />
+    <div
+      data-testid="pos-cart-panel"
+      className="flex flex-col rounded-2xl border border-slate-200/90 bg-white shadow-sm dark:border-slate-800 dark:bg-slate-900 lg:sticky lg:top-4 lg:h-[calc(100vh-2rem)] lg:overflow-hidden"
+    >
+      {/* Compact Cart Header */}
+      <div className="flex shrink-0 items-center justify-between rounded-t-2xl border-b border-slate-100 px-3.5 py-2.5 dark:border-slate-800">
+        <div className="flex min-w-0 items-center gap-2">
+          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-teal-50 text-teal-700 ring-1 ring-teal-100 dark:bg-teal-950/70 dark:text-teal-300 dark:ring-teal-800/70">
+            <ShoppingCart className="h-4 w-4" />
           </div>
-          <div>
-            <h2 className="text-base font-extrabold tracking-tight text-slate-900 dark:text-slate-100 sm:text-lg">
-              Current Sale
-            </h2>
-            <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
-              {totalItemsInCart} {totalItemsInCart === 1 ? 'item' : 'items'} in cart
-            </p>
+          <div className="min-w-0">
+            <div className="flex items-center gap-1.5">
+              <h2 className="text-sm font-extrabold tracking-tight text-slate-900 dark:text-slate-100 sm:text-base">
+                Current Sale
+              </h2>
+              {!cartEmpty && (
+                <span className="rounded-full bg-teal-50 px-2 py-0.5 text-[11px] font-extrabold text-teal-800 ring-1 ring-teal-200/70 dark:bg-teal-950/70 dark:text-teal-300 dark:ring-teal-800/70">
+                  {cart.length} {cart.length === 1 ? 'line' : 'lines'} · {totalItemsInCart} {totalItemsInCart === 1 ? 'unit' : 'units'}
+                </span>
+              )}
+            </div>
+            {cartEmpty && (
+              <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                0 items in cart
+              </p>
+            )}
           </div>
         </div>
         {!cartEmpty && (
@@ -536,167 +629,67 @@ export function PosPage({
             type="button"
             onClick={() => {
               setCart([]);
-              setCashReceived('');
+              setAmountPaid('');
+              setAmountTouched(false);
               setErrorMsg('');
             }}
-            className="min-h-9 rounded-xl px-2.5 text-xs font-bold text-red-600 transition hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/50"
+            className="min-h-8 shrink-0 rounded-lg px-2.5 text-xs font-bold text-red-600 transition hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/50"
           >
             Clear
           </button>
         )}
       </div>
 
-      {/* Cart Items */}
-      <div className="flex-1 space-y-2.5 overflow-y-auto p-3.5 sm:p-4">
+      {/* Independently Scrollable Compact Cart Items */}
+      <div
+        data-testid="pos-cart-list"
+        className="min-h-[196px] flex-1 space-y-1.5 overflow-y-auto overscroll-contain px-3 py-2.5"
+      >
         {cartEmpty ? (
-          <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-slate-200 bg-slate-50/70 px-4 py-10 text-center dark:border-slate-700/80 dark:bg-slate-800/40">
-            <div className="mb-2.5 flex h-12 w-12 items-center justify-center rounded-2xl bg-white text-slate-300 shadow-xs ring-1 ring-slate-200/70 dark:bg-slate-900 dark:text-slate-600 dark:ring-slate-700">
-              <ShoppingCart className="h-6 w-6" />
+          <div className="flex h-full min-h-[144px] flex-col items-center justify-center rounded-xl border border-dashed border-slate-200 bg-slate-50/70 px-4 py-6 text-center dark:border-slate-700/80 dark:bg-slate-800/40">
+            <div className="mb-2 flex h-10 w-10 items-center justify-center rounded-xl bg-white text-slate-300 shadow-2xs ring-1 ring-slate-200/70 dark:bg-slate-900 dark:text-slate-600 dark:ring-slate-700">
+              <ShoppingCart className="h-5 w-5" />
             </div>
             <p className="text-sm font-extrabold text-slate-700 dark:text-slate-200">
               Cart is empty
             </p>
             <p className="mt-0.5 text-xs font-medium text-slate-500 dark:text-slate-400">
-              Tap a medicine to add it
+              Tap a medicine to add it to this sale
             </p>
           </div>
         ) : (
           cart.map((item) => {
             const cartKey = getCartKey(item);
-            const itemPrice = item.unit_price ?? item.medicine.selling_price;
-            const expStatus = getExpiryStatus(item.medicine.expiry_date);
             return (
-              <div
+              <PosCartItemRow
                 key={cartKey}
-                className={`rounded-2xl border p-3 transition ${
-                  expStatus === 'expiring'
-                    ? 'border-orange-300 bg-orange-50/40 dark:border-orange-700/80 dark:bg-orange-950/25'
-                    : 'border-slate-200/90 bg-slate-50/60 dark:border-slate-700/70 dark:bg-slate-800/50'
-                }`}
-              >
-                <div className="flex items-start justify-between gap-2">
-                  <div className="min-w-0">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <p className="text-sm font-extrabold text-slate-900 dark:text-slate-100 sm:text-[15px]">
-                        {item.medicine.name}
-                      </p>
-                      {item.unit_label && (
-                        <span className="rounded-md bg-teal-100 px-1.5 py-0.5 text-[10px] font-bold text-teal-800 dark:bg-teal-950 dark:text-teal-300">
-                          {item.unit_label}
-                        </span>
-                      )}
-                      {item.medicine.requires_prescription && (
-                        <span className="rounded-md bg-sky-100 px-1.5 py-0.5 text-[10px] font-bold text-sky-700 dark:bg-sky-950 dark:text-sky-300">
-                          Rx
-                        </span>
-                      )}
-                    </div>
-                    <p className="mt-0.5 text-[11px] font-medium text-slate-500 dark:text-slate-400">
-                      {formatGHS(itemPrice)} each
-                      {item.tablets_per_unit && item.tablets_per_unit > 1
-                        ? ` • ${item.quantity * item.tablets_per_unit} tabs`
-                        : ''}
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => handleRemoveItem(cartKey)}
-                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-400 transition hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/50 dark:hover:text-red-400"
-                    aria-label={`Remove ${item.medicine.name}`}
-                  >
-                    <Trash2 className="h-4 w-4" />
-                  </button>
-                </div>
-
-                {/* Compact Batch & Expiry single row */}
-                <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px]">
-                  <span className="rounded-md bg-white px-2 py-0.5 font-mono font-semibold text-slate-600 ring-1 ring-slate-200/80 dark:bg-slate-900 dark:text-slate-300 dark:ring-slate-700">
-                    {item.medicine.batch_number}
-                  </span>
-                  <span
-                    className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-semibold ring-1 ${
-                      expStatus === 'expiring'
-                        ? 'bg-orange-100 text-orange-800 ring-orange-300 dark:bg-orange-950/70 dark:text-orange-300 dark:ring-orange-700'
-                        : 'bg-white text-slate-600 ring-slate-200/80 dark:bg-slate-900 dark:text-slate-300 dark:ring-slate-700'
-                    }`}
-                  >
-                    {expStatus === 'expiring' && <Clock className="h-3 w-3" />}
-                    Exp: {formatDate(item.medicine.expiry_date)}
-                  </span>
-                </div>
-
-                {/* Quantity + / - and Line Total */}
-                <div className="mt-2.5 flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => handleUpdateQty(cartKey, -1)}
-                      className="flex h-9 w-9 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-700 shadow-xs transition hover:bg-slate-100 active:scale-95 dark:border-slate-600 dark:bg-slate-900 dark:text-slate-100 dark:hover:bg-slate-700"
-                      aria-label="Decrease quantity"
-                    >
-                      <Minus className="h-4 w-4" />
-                    </button>
-                    <span className="min-w-8 text-center text-base font-extrabold text-slate-900 tabular-nums dark:text-slate-100">
-                      {item.quantity}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => handleUpdateQty(cartKey, 1)}
-                      className="flex h-9 w-9 items-center justify-center rounded-xl bg-teal-700 text-white shadow-xs transition hover:bg-teal-800 active:scale-95 dark:bg-teal-600 dark:hover:bg-teal-500"
-                      aria-label="Increase quantity"
-                    >
-                      <Plus className="h-4 w-4" />
-                    </button>
-                  </div>
-                  <p className="text-base font-extrabold text-teal-800 tabular-nums dark:text-teal-300">
-                    {formatGHS(itemPrice * item.quantity)}
-                  </p>
-                </div>
-
-                {/* Compact Dosage instruction */}
-                <div className="mt-2.5">
-                  <input
-                    type="text"
-                    value={item.dosage_instruction}
-                    onChange={(e) => handleDosageChange(cartKey, e.target.value)}
-                    placeholder="Dosage: e.g. 1 tablet 3x daily"
-                    aria-label={`Dosage instruction for ${item.medicine.name}`}
-                    className="h-9.5 w-full rounded-xl border border-slate-200 bg-white px-3 text-xs font-medium text-slate-900 outline-none transition focus:border-teal-600 focus:ring-2 focus:ring-teal-200 dark:border-slate-600 dark:bg-slate-900 dark:text-slate-100 dark:focus:border-teal-500 dark:focus:ring-teal-900"
-                  />
-                  <div className="mt-1.5 flex gap-1 overflow-x-auto pb-0.5">
-                    {DOSAGE_PRESETS.map((preset) => (
-                      <button
-                        key={preset}
-                        type="button"
-                        onClick={() => handleDosageChange(cartKey, preset)}
-                        className="shrink-0 rounded-md bg-white px-2 py-0.5 text-[10px] font-semibold text-teal-700 ring-1 ring-teal-200/80 transition hover:bg-teal-50 dark:bg-slate-900 dark:text-teal-300 dark:ring-teal-800/80 dark:hover:bg-teal-950/60"
-                      >
-                        {preset}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              </div>
+                item={item}
+                cartKey={cartKey}
+                onUpdateQty={handleUpdateQty}
+                onRemove={handleRemoveItem}
+                onDosageChange={handleDosageChange}
+              />
             );
           })
         )}
       </div>
 
-      {/* Compact Checkout Footer */}
+      {/* Compact Checkout Controls (Scrollable fallback on very short screens so cart items never collapse) */}
       <div
-        className={`space-y-3 border-t border-slate-200/80 bg-slate-50/70 p-3.5 transition-opacity dark:border-slate-800 dark:bg-slate-950/50 sm:p-4 ${
+        data-testid="pos-checkout-controls"
+        className={`shrink-0 space-y-2 border-t border-slate-200/80 bg-slate-50/75 px-3 py-2.5 transition-opacity dark:border-slate-800 dark:bg-slate-950/50 lg:max-h-[46%] lg:overflow-y-auto ${
           cartEmpty ? 'opacity-70' : 'opacity-100'
         }`}
       >
         {errorMsg && (
-          <div className="flex items-start gap-2 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs font-bold text-red-700 dark:border-red-800/70 dark:bg-red-950/60 dark:text-red-300">
-            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+          <div className="flex items-start gap-2 rounded-xl border border-red-200 bg-red-50 px-2.5 py-1.5 text-xs font-bold text-red-700 dark:border-red-800/70 dark:bg-red-950/60 dark:text-red-300">
+            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
             <span>{errorMsg}</span>
           </div>
         )}
 
         {cartHasRx && (
-          <div className="flex items-center gap-2 rounded-xl border border-sky-200 bg-sky-50 px-3 py-2 text-[11px] font-bold text-sky-800 dark:border-sky-800/70 dark:bg-sky-950/50 dark:text-sky-300">
+          <div className="flex items-center gap-1.5 rounded-xl border border-sky-200 bg-sky-50 px-2.5 py-1.5 text-[11px] font-bold text-sky-800 dark:border-sky-800/70 dark:bg-sky-950/50 dark:text-sky-300">
             <FileText className="h-3.5 w-3.5 shrink-0 text-sky-600 dark:text-sky-400" />
             Rx item — Patient &amp; Doctor name required at checkout.
           </div>
@@ -740,7 +733,7 @@ export function PosPage({
                 }}
                 className="inline-flex items-center gap-1 text-[11px] font-extrabold text-teal-700 hover:underline dark:text-teal-300"
               >
-                <UserPlus className="h-3.5 w-3.5" />
+                <UserPlus className="h-3 w-3" />
                 New customer
               </button>
             )}
@@ -748,42 +741,44 @@ export function PosPage({
 
           {isAddingNewCustomer ? (
             <div
-              className={`space-y-2 rounded-2xl border p-2.5 transition ${
+              className={`space-y-1.5 rounded-xl border p-2 transition ${
                 needsCreditCustomer
                   ? 'border-2 border-violet-300 bg-violet-50/60 dark:border-violet-600/80 dark:bg-violet-950/35'
                   : 'border-teal-200 bg-teal-50/50 dark:border-teal-800/70 dark:bg-teal-950/30'
               }`}
             >
-              <div className="relative">
-                <User className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400 dark:text-slate-500" />
-                <input
-                  id="pos-new-customer-name"
-                  type="text"
-                  value={newCustomerName}
-                  onChange={(e) => {
-                    setNewCustomerName(e.target.value);
-                    if (errorMsg) setErrorMsg('');
-                  }}
-                  placeholder="Type customer full name *"
-                  className="h-11 w-full rounded-xl border border-slate-200 bg-white pl-9 pr-3 text-sm font-semibold text-slate-900 outline-none transition placeholder:font-normal placeholder:text-slate-400 focus:border-teal-600 focus:ring-2 focus:ring-teal-200 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:focus:border-teal-500 dark:focus:ring-teal-900"
-                  autoFocus={paymentMethod === 'Credit'}
-                />
+              <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                <div className="relative">
+                  <User className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400 dark:text-slate-500" />
+                  <input
+                    id="pos-new-customer-name"
+                    type="text"
+                    value={newCustomerName}
+                    onChange={(e) => {
+                      setNewCustomerName(e.target.value);
+                      if (errorMsg) setErrorMsg('');
+                    }}
+                    placeholder="Full name *"
+                    className="h-9.5 w-full rounded-lg border border-slate-200 bg-white pl-8 pr-2.5 text-xs font-semibold text-slate-900 outline-none transition placeholder:font-normal placeholder:text-slate-400 focus:border-teal-600 focus:ring-2 focus:ring-teal-200 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:focus:border-teal-500 dark:focus:ring-teal-900"
+                    autoFocus={paymentMethod === 'Credit'}
+                  />
+                </div>
+
+                <div className="relative">
+                  <Phone className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400 dark:text-slate-500" />
+                  <input
+                    id="pos-new-customer-phone"
+                    type="tel"
+                    value={newCustomerPhone}
+                    onChange={(e) => setNewCustomerPhone(e.target.value)}
+                    placeholder="Phone (optional)"
+                    aria-label="New customer phone number (optional)"
+                    className="h-9.5 w-full rounded-lg border border-slate-200 bg-white pl-8 pr-2.5 text-xs font-semibold text-slate-900 outline-none transition placeholder:font-normal placeholder:text-slate-400 focus:border-teal-600 focus:ring-2 focus:ring-teal-200 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:focus:border-teal-500 dark:focus:ring-teal-900"
+                  />
+                </div>
               </div>
 
-              <div className="relative">
-                <Phone className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400 dark:text-slate-500" />
-                <input
-                  id="pos-new-customer-phone"
-                  type="tel"
-                  value={newCustomerPhone}
-                  onChange={(e) => setNewCustomerPhone(e.target.value)}
-                  placeholder="Phone number (optional, e.g. 0244123456)"
-                  aria-label="New customer phone number (optional)"
-                  className="h-10.5 w-full rounded-xl border border-slate-200 bg-white pl-9 pr-3 text-xs font-semibold text-slate-900 outline-none transition placeholder:font-normal placeholder:text-slate-400 focus:border-teal-600 focus:ring-2 focus:ring-teal-200 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:focus:border-teal-500 dark:focus:ring-teal-900"
-                />
-              </div>
-
-              <p className="px-0.5 text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+              <p className="px-0.5 text-[10.5px] font-semibold text-slate-600 dark:text-slate-300">
                 {paymentMethod === 'Credit'
                   ? 'First-time credit customer — saved automatically to track payment.'
                   : 'New customer will be saved automatically with this sale.'}
@@ -793,7 +788,7 @@ export function PosPage({
             <>
               <div className="relative">
                 <User
-                  className={`pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 ${
+                  className={`pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 ${
                     needsCreditCustomer
                       ? 'text-orange-600 dark:text-orange-400'
                       : 'text-slate-400 dark:text-slate-500'
@@ -811,7 +806,7 @@ export function PosPage({
                     }
                     setSelectedPatientId(e.target.value);
                   }}
-                  className={`h-11 w-full rounded-xl bg-white pl-9 pr-3 text-sm font-semibold text-slate-900 outline-none transition dark:bg-slate-900 dark:text-slate-100 dark:focus:bg-slate-900 ${
+                  className={`h-9.5 w-full rounded-xl bg-white pl-8 pr-3 text-xs font-semibold text-slate-900 outline-none transition dark:bg-slate-900 dark:text-slate-100 dark:focus:bg-slate-900 sm:text-sm ${
                     needsCreditCustomer
                       ? 'border-2 border-orange-400 ring-2 ring-orange-100 focus:border-orange-500 dark:border-orange-500/80 dark:ring-orange-950/60'
                       : 'border border-slate-200 focus:border-teal-600 focus:ring-2 focus:ring-teal-200 dark:border-slate-700 dark:focus:border-teal-500 dark:focus:ring-teal-900'
@@ -829,7 +824,7 @@ export function PosPage({
               </div>
               {needsCreditCustomer && !cartEmpty && (
                 <p className="mt-1 text-[11px] font-bold text-orange-700 dark:text-orange-400">
-                  Pick a customer above or tap <span className="underline">New customer</span> to type their name.
+                  Pick a customer above or tap <span className="underline">New customer</span>.
                 </p>
               )}
               {selectedPatient && selectedPatient.amount_owed > 0 && (
@@ -841,143 +836,194 @@ export function PosPage({
           )}
         </div>
 
-        {/* Color-Coded Payment Methods */}
+        {/* Compact 2-Row Color-Coded Payment Methods */}
         <div>
           <p className="mb-1 text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
             Payment Method
           </p>
-          <div className="grid grid-cols-2 gap-1.5">
-            {PAYMENT_METHODS.map((method) => {
+          <div className="grid grid-cols-3 gap-1.5">
+            {PRIMARY_PAYMENT_METHODS.map((method) => {
               const Icon = getPaymentIcon(method);
               const active = paymentMethod === method;
               return (
                 <button
                   key={method}
                   type="button"
-                  onClick={() => setPaymentMethod(method)}
-                  className={`flex min-h-10.5 items-center justify-center gap-1.5 rounded-xl border px-2 py-2 text-xs font-extrabold transition active:scale-[0.98] sm:text-sm ${getPaymentButtonClass(
+                  onClick={() => handleSelectPaymentMethod(method)}
+                  className={`flex min-h-9 items-center justify-center gap-1 rounded-xl border px-2 py-1.5 text-xs font-extrabold transition active:scale-[0.98] ${getPaymentButtonClass(
                     method,
                     active
                   )}`}
                 >
-                  <Icon className="h-4 w-4 shrink-0" />
+                  <Icon className="h-3.5 w-3.5 shrink-0" />
                   <span className="truncate">{method}</span>
                 </button>
               );
             })}
           </div>
-          <button
-            type="button"
-            onClick={() => {
-              setPaymentMethod('Credit');
-              if (patients.length === 0 && !selectedPatientId) {
-                setIsAddingNewCustomer(true);
-              }
-            }}
-            className={`mt-1.5 flex min-h-10 w-full items-center justify-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-bold transition active:scale-[0.98] ${getPaymentButtonClass(
-              'Credit',
-              paymentMethod === 'Credit'
-            )}`}
-          >
-            <Wallet className="h-3.5 w-3.5" />
-            Credit (Pay Later)
-          </button>
+          <div className="mt-1.5 grid grid-cols-2 gap-1.5">
+            {SECONDARY_PAYMENT_METHODS.map((method) => {
+              const Icon = getPaymentIcon(method);
+              const active = paymentMethod === method;
+              return (
+                <button
+                  key={method}
+                  type="button"
+                  onClick={() => handleSelectPaymentMethod(method)}
+                  className={`flex min-h-9 items-center justify-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs font-extrabold transition active:scale-[0.98] ${getPaymentButtonClass(
+                    method,
+                    active
+                  )}`}
+                >
+                  <Icon className="h-3.5 w-3.5 shrink-0" />
+                  <span className="truncate">
+                    {method === 'Credit' ? 'Credit (Pay Later)' : method}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
         </div>
 
-        {/* Quick Cash Received / Change Helper (Cash only when cart has items) */}
-        {!cartEmpty && paymentMethod === 'Cash' && (
-          <div className="rounded-2xl border border-slate-200/90 bg-white p-2.5 dark:border-slate-800 dark:bg-slate-900">
-            <div className="mb-1.5 flex items-center justify-between gap-2">
+        {/* Compact Amount Paid & Validation Panel (All Payment Methods) */}
+        {!cartEmpty && (
+          <div className="space-y-1.5 rounded-xl border border-slate-200/90 bg-white p-2.5 dark:border-slate-800 dark:bg-slate-900">
+            <div className="flex items-center justify-between gap-2">
               <label
-                htmlFor="pos-cash-received"
+                htmlFor="pos-amount-paid"
                 className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400"
               >
-                Cash Received
+                {paymentMethod === 'Credit'
+                  ? 'Initial Paid (GH₵)'
+                  : `Amount Paid (GH₵)`}
               </label>
-              {cashReceived !== '' && (
-                <button
-                  type="button"
-                  onClick={() => setCashReceived('')}
-                  className="text-[11px] font-bold text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200"
-                >
-                  Clear
-                </button>
-              )}
+              <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10.5px] font-bold text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                {paymentMethod}
+              </span>
             </div>
 
             <div className="flex items-center gap-1.5">
               <input
-                id="pos-cash-received"
+                id="pos-amount-paid"
                 type="number"
                 min="0"
-                step="0.5"
-                value={cashReceived}
-                onChange={(e) => setCashReceived(e.target.value)}
-                placeholder="GH¢"
-                className="h-9.5 w-24 shrink-0 rounded-xl border border-slate-200 bg-slate-50 px-2.5 text-sm font-bold text-slate-900 tabular-nums outline-none transition focus:border-teal-600 focus:bg-white focus:ring-2 focus:ring-teal-200 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:focus:border-teal-500 dark:focus:bg-slate-800 dark:focus:ring-teal-900"
+                step="0.01"
+                value={amountPaid}
+                onChange={(e) => {
+                  setAmountTouched(true);
+                  setAmountPaid(e.target.value);
+                  if (errorMsg) setErrorMsg('');
+                }}
+                placeholder={paymentMethod === 'Credit' ? '0.00' : cartTotal.toFixed(2)}
+                aria-invalid={!paymentValidation.valid}
+                className={`h-9.5 min-w-0 flex-1 rounded-lg border bg-slate-50 px-2.5 text-sm font-extrabold text-slate-900 tabular-nums outline-none transition focus:bg-white dark:bg-slate-800 dark:text-slate-100 dark:focus:bg-slate-800 ${
+                  paymentValidation.valid
+                    ? 'border-slate-200 focus:border-teal-600 focus:ring-2 focus:ring-teal-200 dark:border-slate-700 dark:focus:border-teal-500 dark:focus:ring-teal-900'
+                    : 'border-red-400 focus:border-red-500 focus:ring-2 focus:ring-red-200 dark:border-red-500/80 dark:focus:border-red-400 dark:focus:ring-red-950'
+                }`}
               />
-              <div className="flex flex-1 gap-1 overflow-x-auto">
+              {paymentMethod === 'Credit' ? (
+                <div className="flex shrink-0 gap-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAmountTouched(true);
+                      setAmountPaid('0.00');
+                      setErrorMsg('');
+                    }}
+                    className="min-h-9.5 rounded-lg bg-slate-100 px-2 text-[11px] font-bold text-slate-700 transition hover:bg-violet-50 hover:text-violet-800 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-violet-950/60 dark:hover:text-violet-300"
+                  >
+                    GH₵ 0
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAmountTouched(true);
+                      setAmountPaid(cartTotal.toFixed(2));
+                      setErrorMsg('');
+                    }}
+                    className="min-h-9.5 rounded-lg bg-slate-100 px-2 text-[11px] font-bold text-slate-700 transition hover:bg-teal-50 hover:text-teal-800 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-teal-950/60 dark:hover:text-teal-300"
+                  >
+                    Full
+                  </button>
+                </div>
+              ) : (
                 <button
                   type="button"
-                  onClick={() => setCashReceived(cartTotal.toFixed(2))}
-                  className="shrink-0 rounded-lg bg-slate-100 px-2 py-1.5 text-[11px] font-bold text-slate-700 transition hover:bg-teal-50 hover:text-teal-800 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-teal-950/60 dark:hover:text-teal-300"
+                  onClick={() => {
+                    setAmountTouched(false);
+                    setAmountPaid(cartTotal.toFixed(2));
+                    setErrorMsg('');
+                  }}
+                  className="min-h-9.5 shrink-0 rounded-lg bg-teal-50 px-2.5 text-xs font-extrabold text-teal-800 ring-1 ring-teal-200/80 transition hover:bg-teal-100 dark:bg-teal-950/60 dark:text-teal-300 dark:ring-teal-800/70"
                 >
                   Exact
                 </button>
-                {QUICK_CASH_NOTES.map((note) => (
-                  <button
-                    key={note}
-                    type="button"
-                    onClick={() => setCashReceived(String(note))}
-                    className="shrink-0 rounded-lg bg-slate-100 px-2 py-1.5 text-[11px] font-bold text-slate-700 tabular-nums transition hover:bg-teal-50 hover:text-teal-800 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-teal-950/60 dark:hover:text-teal-300"
-                  >
-                    {note}
-                  </button>
-                ))}
-              </div>
+              )}
             </div>
 
-            {cashDiff !== null && (
+            {paymentMethod === 'Credit' && paymentValidation.valid && (
               <div
-                className={`mt-2 flex items-center justify-between rounded-xl px-3 py-1.5 text-xs font-extrabold tabular-nums ${
-                  cashDiff >= 0
-                    ? 'bg-emerald-50 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
-                    : 'bg-red-50 text-red-700 dark:bg-red-950/60 dark:text-red-300'
+                className={`flex items-center justify-between rounded-lg px-2.5 py-1.5 text-xs font-extrabold tabular-nums ${
+                  paymentValidation.outstandingBalance > 0
+                    ? 'bg-violet-50 text-violet-900 ring-1 ring-violet-200/80 dark:bg-violet-950/50 dark:text-violet-200 dark:ring-violet-800/70'
+                    : 'bg-emerald-50 text-emerald-800 ring-1 ring-emerald-200/80 dark:bg-emerald-950/50 dark:text-emerald-300 dark:ring-emerald-800/70'
                 }`}
               >
-                <span>{cashDiff >= 0 ? 'Change to give' : 'Short by'}</span>
-                <span>{formatGHS(Math.abs(cashDiff))}</span>
+                <span>Outstanding Balance</span>
+                <span>{formatGHS(paymentValidation.outstandingBalance)}</span>
               </div>
+            )}
+
+            {!paymentValidation.valid && paymentValidation.errorMessage && (
+              <p
+                role="alert"
+                className="rounded-lg border border-red-200 bg-red-50 px-2.5 py-1.5 text-xs font-bold text-red-700 dark:border-red-800/70 dark:bg-red-950/60 dark:text-red-300"
+              >
+                {paymentValidation.errorMessage}
+              </p>
             )}
           </div>
         )}
+      </div>
 
-        {/* Soft-Mint Total Summary Strip */}
-        <div className="flex items-center justify-between rounded-2xl bg-gradient-to-r from-teal-50/90 to-emerald-50/60 px-4 py-2.5 ring-1 ring-teal-100 dark:from-teal-950/50 dark:to-slate-900/60 dark:ring-teal-800/60">
-          <div>
-            <p className="text-xs font-bold uppercase tracking-wider text-teal-800 dark:text-teal-300">
-              Total
-            </p>
-            <p className="text-[11px] font-medium text-teal-700/80 dark:text-teal-300/70">
-              {totalItemsInCart} {totalItemsInCart === 1 ? 'item' : 'items'}
-            </p>
+      {/* Pinned Payment Summary & Checkout Action (Always Accessible, Never Covers Cart Items) */}
+      <div
+        data-testid="pos-sticky-summary"
+        className="sticky bottom-16 z-10 shrink-0 space-y-2 rounded-b-2xl border-t border-slate-200/90 bg-white/95 px-3 py-2.5 backdrop-blur-sm dark:border-slate-800 dark:bg-slate-900/95 lg:static"
+      >
+        <div className="rounded-xl bg-gradient-to-r from-teal-50/90 to-emerald-50/60 px-3 py-2 ring-1 ring-teal-100 dark:from-teal-950/50 dark:to-slate-900/60 dark:ring-teal-800/60">
+          <div className="flex items-center justify-between gap-2">
+            <div className="min-w-0">
+              <p className="text-[11px] font-bold uppercase tracking-wider text-teal-800 dark:text-teal-300">
+                Total Payable
+              </p>
+              <p className="truncate text-[11px] font-semibold text-teal-700/90 tabular-nums dark:text-teal-300/80">
+                {paymentMethod}
+                {!cartEmpty && paymentValidation.normalizedAmountPaid !== null
+                  ? ` · Paid ${formatGHS(paymentValidation.normalizedAmountPaid)}`
+                  : ''}
+                {!cartEmpty && paymentMethod === 'Credit'
+                  ? ` · Bal ${formatGHS(paymentValidation.outstandingBalance)}`
+                  : ''}
+              </p>
+            </div>
+            <span className="shrink-0 text-xl font-extrabold tracking-tight text-slate-950 tabular-nums dark:text-slate-100">
+              {formatGHS(cartTotal)}
+            </span>
           </div>
-          <span className="text-2xl font-extrabold tracking-tight text-slate-950 tabular-nums dark:text-slate-100">
-            {formatGHS(cartTotal)}
-          </span>
         </div>
 
-        {/* Complete Sale Button */}
         <button
           type="button"
           onClick={handleCheckoutClick}
-          disabled={cartEmpty || submitting}
-          className="flex min-h-13 w-full items-center justify-center gap-2 rounded-2xl bg-teal-700 px-5 py-3 text-base font-extrabold text-white shadow-lg shadow-teal-700/20 transition hover:bg-teal-800 active:scale-[0.99] disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-500 disabled:shadow-none dark:bg-teal-600 dark:hover:bg-teal-500 dark:disabled:bg-slate-800 dark:disabled:text-slate-500"
+          disabled={checkoutDisabled}
+          className="flex min-h-11 w-full items-center justify-center gap-2 rounded-xl bg-teal-700 px-4 py-2.5 text-sm font-extrabold text-white shadow-md shadow-teal-700/20 transition hover:bg-teal-800 active:scale-[0.99] disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-500 disabled:shadow-none dark:bg-teal-600 dark:hover:bg-teal-500 dark:disabled:bg-slate-800 dark:disabled:text-slate-500 sm:text-base"
         >
           {submitting ? (
-            <Loader2 className="h-5 w-5 animate-spin" />
+            <Loader2 className="h-4.5 w-4.5 animate-spin" />
           ) : (
-            <ShoppingCart className="h-5 w-5" />
+            <ShoppingCart className="h-4.5 w-4.5" />
           )}
           {cartEmpty
             ? 'Add a medicine to sell'
@@ -1067,10 +1113,10 @@ export function PosPage({
       </div>
 
       {/* Desktop 2-Column Split */}
-      <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
+      <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
         {/* Left: Search & Medicine Cards */}
         <div
-          className={`space-y-4 lg:col-span-7 xl:col-span-8 ${
+          className={`min-w-0 space-y-4 lg:col-span-7 ${
             mobileTab === 'cart' ? 'hidden lg:block' : 'block'
           }`}
         >
@@ -1218,7 +1264,7 @@ export function PosPage({
 
         {/* Right: Cart & Checkout */}
         <div
-          className={`lg:col-span-5 xl:col-span-4 ${
+          className={`min-w-0 lg:col-span-5 ${
             mobileTab === 'browse' ? 'hidden lg:block' : 'block'
           }`}
         >

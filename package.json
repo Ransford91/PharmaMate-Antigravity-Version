@@ -9,7 +9,7 @@
     "build": "tsc --noEmit && vite build",
     "build:staging": "tsc --noEmit && vite build --mode staging",
     "preview": "vite preview",
-    "test": "node --test tests/addMedicine.test.mjs tests/v20301Compatibility.test.mjs tests/notifications.test.mjs tests/salesHistorySummary.test.mjs"
+    "test": "node --test tests/addMedicine.test.mjs tests/v20301Compatibility.test.mjs tests/notifications.test.mjs tests/salesHistorySummary.test.mjs tests/checkoutPaymentValidation.test.mjs"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.121.0",
