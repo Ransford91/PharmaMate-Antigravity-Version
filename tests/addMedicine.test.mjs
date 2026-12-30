@@ -489,7 +489,7 @@ test('V2.03.01 SQL revokes direct medicines INSERT, preserves SELECT/DELETE/colu
 
 test('V2.03.01 SQL §12 G checks effective column-level INSERT via has_column_privilege & documents frontend-first cutover', () => {
   const sqlPath = path.join(repoRoot, 'supabase', 'PharmaMate_V2_03_01_batches.sql');
-  const sql = fs.readFileSync(sqlPath, 'utf8');
+  const sql = fs.readFileSync(sqlPath, 'utf8').replace(/\r\n/g, '\n');
   const sqlNoComments = sql.replace(/--.*$/gm, '');
 
   // Controlled frontend-first / maintenance-window deployment order comment

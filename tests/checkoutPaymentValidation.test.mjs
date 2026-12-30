@@ -474,7 +474,7 @@ test('11. V2_03_02 SQL enforces server-side payment validation, idempotency, cre
 });
 
 // 12. POS compact horizontal cart & responsive layout verification
-test('12. POS cart uses compact horizontal rows, independently scrollable cart list, pinned summary, and dark-mode parity', () => {
+test('12. POS cart uses compact horizontal rows, min-h-0 flex-1 scrollable cart list, 100dvh+100vh fallback, pinned summary, and dark-mode parity', () => {
   const posPageSrc = fs.readFileSync(
     path.join(repoRoot, 'src', 'pages', 'PosPage.tsx'),
     'utf8'
@@ -483,8 +483,12 @@ test('12. POS cart uses compact horizontal rows, independently scrollable cart l
     path.join(repoRoot, 'src', 'components', 'PosCartItemRow.tsx'),
     'utf8'
   );
+  const indexCssSrc = fs.readFileSync(
+    path.join(repoRoot, 'src', 'index.css'),
+    'utf8'
+  );
 
-  // Compact row preserves all required medicine fields & collapsible dosage
+  // Compact row preserves all required medicine fields, single-line long-name truncation, & optional dosage
   assert.match(cartRowSrc, /item\.medicine\.name/);
   assert.match(cartRowSrc, /formatGHS\(unitPrice\)/);
   assert.match(cartRowSrc, /item\.medicine\.batch_number/);
@@ -493,25 +497,38 @@ test('12. POS cart uses compact horizontal rows, independently scrollable cart l
   assert.match(cartRowSrc, /onUpdateQty\(cartKey, 1\)/);
   assert.match(cartRowSrc, /formatGHS\(lineTotal\)/);
   assert.match(cartRowSrc, /onRemove\(cartKey\)/);
-  assert.match(cartRowSrc, /line-clamp-2 break-words/);
+  assert.match(cartRowSrc, /truncate text-\[13px\]/);
   assert.match(cartRowSrc, /title=\{item\.medicine\.name\}/);
   assert.match(cartRowSrc, /aria-expanded=\{dosageOpen\}/);
 
-  // PosPage wires PosCartItemRow inside an independently scrollable list with guaranteed height
+  // PosPage uses proper min-h-0 flex-1 (no restrictive min-h-[196px] that clips pinned summary)
   assert.match(posPageSrc, /<PosCartItemRow/);
   assert.match(posPageSrc, /data-testid="pos-cart-list"/);
-  assert.match(posPageSrc, /min-h-\[196px\] flex-1 space-y-1\.5 overflow-y-auto overscroll-contain/);
+  assert.match(
+    posPageSrc,
+    /min-h-0 flex-1 space-y-1\.5 overflow-y-auto overscroll-contain scroll-pb-2/
+  );
+  assert.equal(
+    posPageSrc.includes('min-h-[196px]'),
+    false,
+    'PosPage.tsx must not use restrictive min-h-[196px] on pos-cart-list'
+  );
 
-  // Desktop viewport-fitted panel & pinned summary (and non-clipped sticky on mobile)
-  assert.match(posPageSrc, /lg:sticky lg:top-4 lg:h-\[calc\(100vh-2rem\)\] lg:overflow-hidden/);
+  // Desktop viewport-aware panel (100vh fallback + 100dvh override) & pinned summary (non-clipped on mobile)
+  assert.match(posPageSrc, /pos-cart-panel-desktop flex flex-col[\s\S]*lg:sticky lg:top-3 lg:overflow-hidden/);
+  assert.match(
+    indexCssSrc,
+    /@media\s*\(min-width:\s*1024px\)\s*\{\s*\.pos-cart-panel-desktop\s*\{\s*height:\s*calc\(100vh - 1\.5rem\);\s*height:\s*calc\(100dvh - 1\.5rem\);/
+  );
   assert.match(posPageSrc, /data-testid="pos-sticky-summary"/);
   assert.match(posPageSrc, /sticky bottom-16 z-10 shrink-0[\s\S]*lg:static/);
 
-  // Responsive grid prevents horizontal overflow and keeps 2-row payment methods
+  // Responsive grid prevents horizontal overflow and keeps 2-row payment methods + Credit Outstanding
   assert.match(posPageSrc, /min-w-0 space-y-4 lg:col-span-7/);
   assert.match(posPageSrc, /min-w-0 lg:col-span-5/);
   assert.match(posPageSrc, /PRIMARY_PAYMENT_METHODS/);
   assert.match(posPageSrc, /SECONDARY_PAYMENT_METHODS/);
+  assert.match(posPageSrc, /Outstanding Balance/);
 
   // Dark-mode regression guard: zero unmatched focus:bg-white
   for (const [label, src] of [
@@ -524,4 +541,178 @@ test('12. POS cart uses compact horizontal rows, independently scrollable cart l
     );
     assert.equal(unmatched.length, 0, `${label} must have zero unmatched focus:bg-white`);
   }
+});
+
+// 13. Runtime POS browsing card selection state: add, increment without duplicates, stock cap, remove, re-add
+test('13. POS cart selection helper derives selected quantities, prevents duplicates, enforces stock, and resets on removal', async () => {
+  const { pathToFileURL } = await import('node:url');
+  const posCartUrl = pathToFileURL(
+    path.join(repoRoot, 'src', 'lib', 'posCart.ts')
+  ).href;
+  const {
+    addStandardMedicineToCart,
+    getCartKey,
+    getCartQuantityByMedicineId,
+    removeCartItemByKey,
+    updateCartQuantityByKey,
+  } = await import(posCartUrl);
+
+  const medA = {
+    id: 'med-a',
+    name: 'Amoxicillin Capsules 500mg',
+    generic_name: 'Amoxicillin',
+    brand: 'Kinapharma',
+    category: 'Antibiotic',
+    strength: '500mg',
+    selling_price: 28,
+    cost_price: 17,
+    stock_quantity: 2,
+    batch_number: 'BN-AM209',
+    expiry_date: '2029-08-12',
+    supplier_id: null,
+    supplier_name: '',
+    requires_prescription: true,
+    created_at: '2026-01-01T00:00:00Z',
+  };
+  const medB = {
+    ...medA,
+    id: 'med-b',
+    name: 'Paracetamol 500mg',
+    generic_name: 'Acetaminophen',
+    stock_quantity: 10,
+    batch_number: 'BN-PX03',
+    requires_prescription: false,
+  };
+
+  let cart = [];
+  assert.equal(getCartQuantityByMedicineId(cart).get(medA.id) ?? 0, 0);
+
+  // Add medA -> selected with qty 1
+  let res = addStandardMedicineToCart(cart, medA);
+  assert.equal(res.error, null);
+  cart = res.nextCart;
+  assert.equal(cart.length, 1);
+  assert.equal(getCartQuantityByMedicineId(cart).get(medA.id), 1);
+
+  // Select medA again -> increments existing cart entry without creating a duplicate
+  res = addStandardMedicineToCart(cart, medA);
+  assert.equal(res.error, null);
+  cart = res.nextCart;
+  assert.equal(cart.length, 1);
+  assert.equal(getCartQuantityByMedicineId(cart).get(medA.id), 2);
+
+  // Select medA a third time -> blocked by stock_quantity (2)
+  res = addStandardMedicineToCart(cart, medA);
+  assert.match(res.error ?? '', /Only 2 left in stock/i);
+  cart = res.nextCart;
+  assert.equal(cart.length, 1);
+  assert.equal(getCartQuantityByMedicineId(cart).get(medA.id), 2);
+
+  // Add medB -> both distinct entries tracked independently
+  res = addStandardMedicineToCart(cart, medB);
+  assert.equal(res.error, null);
+  cart = res.nextCart;
+  assert.equal(cart.length, 2);
+  let counts = getCartQuantityByMedicineId(cart);
+  assert.equal(counts.get(medA.id), 2);
+  assert.equal(counts.get(medB.id), 1);
+  assert.equal(counts.get('med-unselected') ?? 0, 0);
+
+  // Increment medB via cart quantity control -> immediately reflects qty 2
+  const medBKey = getCartKey({ medicine: medB });
+  res = updateCartQuantityByKey(cart, medBKey, 1);
+  assert.equal(res.error, null);
+  cart = res.nextCart;
+  assert.equal(getCartQuantityByMedicineId(cart).get(medB.id), 2);
+
+  // Decrement medB twice -> reaches 0 and is immediately unselected
+  cart = updateCartQuantityByKey(cart, medBKey, -1).nextCart;
+  assert.equal(getCartQuantityByMedicineId(cart).get(medB.id), 1);
+  cart = updateCartQuantityByKey(cart, medBKey, -1).nextCart;
+  assert.equal(getCartQuantityByMedicineId(cart).get(medB.id) ?? 0, 0);
+  assert.equal(cart.length, 1);
+
+  // Remove medA explicitly -> immediately restores unselected state
+  const medAKey = getCartKey({ medicine: medA });
+  cart = removeCartItemByKey(cart, medAKey);
+  assert.equal(cart.length, 0);
+  assert.equal(getCartQuantityByMedicineId(cart).get(medA.id) ?? 0, 0);
+
+  // Re-add medA -> cleanly returns to selected qty 1
+  res = addStandardMedicineToCart(cart, medA);
+  assert.equal(res.error, null);
+  cart = res.nextCart;
+  assert.equal(cart.length, 1);
+  assert.equal(getCartQuantityByMedicineId(cart).get(medA.id), 1);
+});
+
+// 14. POS browsing card selected-in-cart visual distinction (dark navy theme & badges)
+test('14. POS medicine browsing cards visually distinguish selected items with subtle teal tint, checkmark Added badge, and cart qty', () => {
+  const posPageSrc = fs.readFileSync(
+    path.join(repoRoot, 'src', 'pages', 'PosPage.tsx'),
+    'utf8'
+  );
+
+  // Selected state derived directly from cart state
+  assert.match(posPageSrc, /cartQtyByMedicineId = useMemo\(\s*\(\) => getCartQuantityByMedicineId\(cart\),\s*\[cart\]\s*\)/);
+  assert.match(posPageSrc, /const qtyInCart = cartQtyByMedicineId\.get\(med\.id\) \?\? 0;/);
+  assert.match(posPageSrc, /const inCart = qtyInCart > 0;/);
+
+  // Card accessibility & state attributes
+  assert.match(posPageSrc, /data-testid="pos-medicine-card"/);
+  assert.match(posPageSrc, /data-in-cart=\{inCart \? 'true' : 'false'\}/);
+  assert.match(posPageSrc, /aria-pressed=\{inCart\}/);
+
+  // Selected state uses subtle teal tint + visible teal border (taking precedence over expiring border)
+  assert.match(
+    posPageSrc,
+    /inCart\s*\?\s*'border-teal-600 bg-teal-50\/75 ring-1 ring-teal-500\/25[\s\S]*dark:border-teal-400\/80 dark:bg-teal-950\/55 dark:ring-teal-400\/25/
+  );
+  // Unselected cards preserve neutral dark navy styling
+  assert.match(
+    posPageSrc,
+    /'border-slate-200 bg-white shadow-sm hover:border-teal-500 hover:shadow-md dark:border-slate-800 dark:bg-slate-900 dark:hover:border-teal-600'/
+  );
+
+  // Checkmark "Added" indicator and cart quantity readout
+  assert.match(posPageSrc, /data-testid="pos-med-added-badge"/);
+  assert.match(posPageSrc, /<Check className="h-3 w-3 stroke-\[2\.75\]" \/>/);
+  assert.match(posPageSrc, /data-testid=\{inCart \? 'pos-med-cart-qty' : undefined\}/);
+  assert.match(posPageSrc, /\$\{qtyInCart\} in cart/);
+});
+
+// 15. Cart panel flex hierarchy & payment summary non-clipping regression guard
+test('15. POS cart panel preserves non-clipping flex hierarchy (header -> min-h-0 flex-1 list -> compact controls -> pinned summary)', () => {
+  const posPageSrc = fs.readFileSync(
+    path.join(repoRoot, 'src', 'pages', 'PosPage.tsx'),
+    'utf8'
+  );
+
+  const panelIdx = posPageSrc.indexOf('data-testid="pos-cart-panel"');
+  const listIdx = posPageSrc.indexOf('data-testid="pos-cart-list"');
+  const controlsIdx = posPageSrc.indexOf('data-testid="pos-checkout-controls"');
+  const summaryIdx = posPageSrc.indexOf('data-testid="pos-sticky-summary"');
+
+  assert.ok(panelIdx > -1, 'pos-cart-panel must exist');
+  assert.ok(listIdx > panelIdx, 'pos-cart-list must come after pos-cart-panel');
+  assert.ok(controlsIdx > listIdx, 'pos-checkout-controls must come after pos-cart-list');
+  assert.ok(summaryIdx > controlsIdx, 'pos-sticky-summary must come after pos-checkout-controls');
+
+  // Panel must only clip overflow on lg+ (so mobile sticky summary is never broken by overflow-hidden)
+  const panelTag = posPageSrc.slice(panelIdx, posPageSrc.indexOf('>', panelIdx) + 1);
+  assert.match(panelTag, /lg:overflow-hidden/);
+  assert.equal(/\soverflow-hidden/.test(panelTag), false, 'Mobile pos-cart-panel must not set overflow-hidden');
+
+  // Checkout controls stay bounded and compact so cart list keeps generous vertical space
+  const controlsTag = posPageSrc.slice(controlsIdx, posPageSrc.indexOf('>', controlsIdx) + 1);
+  assert.match(controlsTag, /shrink-0/);
+  assert.match(controlsTag, /lg:max-h-\[44%\] lg:overflow-y-auto/);
+
+  // Summary stays shrink-0 (never compressed or clipped) and includes Complete Sale button
+  const summaryEndIdx = posPageSrc.indexOf('</button>', summaryIdx);
+  assert.ok(summaryEndIdx > summaryIdx, 'Expected Complete Sale button inside pos-sticky-summary');
+  const summaryBlock = posPageSrc.slice(summaryIdx, summaryEndIdx + '</button>'.length);
+  assert.match(summaryBlock, /shrink-0/);
+  assert.match(summaryBlock, /Total Payable/);
+  assert.match(summaryBlock, /Complete Sale/);
 });
