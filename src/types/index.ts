@@ -106,8 +106,23 @@ export interface Sale {
   status?: SaleStatus;
   void_reason?: string;
   voided_at?: string | null;
+  idempotency_key?: string | null;
   created_at: string;
   items: SaleItem[];
+}
+
+export type CreditPaymentType = 'initial_credit_payment' | 'credit_repayment';
+
+export interface CreditPayment {
+  id: string;
+  user_id: string;
+  patient_id: string;
+  sale_id: string | null;
+  amount: number;
+  payment_type: CreditPaymentType;
+  notes: string;
+  idempotency_key?: string | null;
+  created_at: string;
 }
 
 export interface CartItem {

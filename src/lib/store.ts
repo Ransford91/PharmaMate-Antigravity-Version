@@ -19,6 +19,11 @@ import {
   type BatchFoundationStatus,
   type MedicineUpdateOptions,
 } from './batchFoundation';
+import {
+  parsePaymentAmount,
+  roundCurrency,
+  validateCheckoutPayment,
+} from './checkoutPayment';
 import { generateReceiptNumber, getExpiryStatus } from './format';
 import { createSeedDatabase, type LocalDatabase } from './localSeed';
 import { isSupabaseConfigured, supabase } from './supabase';
@@ -1041,14 +1046,20 @@ export async function updatePatient(id: string, input: PatientInput): Promise<Pa
 
 export async function recordPatientPayment(
   patientId: string,
-  amount: number
+  amount: number,
+  idempotencyKey?: string
 ): Promise<number> {
-  if (amount <= 0) throw new Error('Please enter an amount greater than 0.');
+  const parsedAmount = parsePaymentAmount(amount);
+  if (parsedAmount === null || parsedAmount <= 0) {
+    throw new Error('Please enter a valid payment amount greater than 0 (up to 2 decimal places).');
+  }
+  const cleanKey = idempotencyKey?.trim() || null;
 
   if (isSupabaseConfigured && supabase) {
     const { data, error } = await supabase.rpc('record_credit_payment', {
       p_patient_id: patientId,
-      p_amount: amount,
+      p_amount: parsedAmount,
+      p_idempotency_key: cleanKey,
     });
     if (error) throw new Error(error.message);
     return Number(data ?? 0);
@@ -1058,8 +1069,29 @@ export async function recordPatientPayment(
   const patient = db.patients.find((p) => p.id === patientId);
   if (!patient) throw new Error('Patient not found');
 
-  const apply = Math.min(Number(amount.toFixed(2)), patient.amount_owed);
-  let remaining = apply;
+  db.credit_payments = db.credit_payments ?? [];
+  if (cleanKey) {
+    const existing = db.credit_payments.find((cp) => cp.idempotency_key === cleanKey);
+    if (existing) {
+      if (existing.patient_id !== patientId || existing.amount !== parsedAmount) {
+        throw new Error(
+          'Idempotency key conflict: this payment key was already used for a different repayment.'
+        );
+      }
+      return patient.amount_owed;
+    }
+  }
+
+  if (patient.amount_owed <= 0) {
+    throw new Error('This customer has no outstanding credit balance.');
+  }
+  if (parsedAmount > roundCurrency(patient.amount_owed)) {
+    throw new Error(
+      `Payment amount (GH¢ ${parsedAmount.toFixed(2)}) exceeds customer outstanding balance (GH¢ ${roundCurrency(patient.amount_owed).toFixed(2)}).`
+    );
+  }
+
+  let remaining = parsedAmount;
 
   const unpaidSales = db.sales
     .filter(
@@ -1073,13 +1105,24 @@ export async function recordPatientPayment(
 
   for (const sale of unpaidSales) {
     if (remaining <= 0) break;
-    const due = Number((sale.total_amount - sale.credit_paid).toFixed(2));
+    const due = roundCurrency(sale.total_amount - sale.credit_paid);
     const payHere = Math.min(remaining, due);
-    sale.credit_paid = Number((sale.credit_paid + payHere).toFixed(2));
-    remaining = Number((remaining - payHere).toFixed(2));
+    sale.credit_paid = roundCurrency(sale.credit_paid + payHere);
+    remaining = roundCurrency(remaining - payHere);
   }
 
-  patient.amount_owed = Math.max(0, Number((patient.amount_owed - apply).toFixed(2)));
+  patient.amount_owed = Math.max(0, roundCurrency(patient.amount_owed - parsedAmount));
+  db.credit_payments.unshift({
+    id: randomId('cp'),
+    user_id: 'local-pharmacist-1',
+    patient_id: patientId,
+    sale_id: null,
+    amount: parsedAmount,
+    payment_type: 'credit_repayment',
+    notes: 'Credit repayment recorded',
+    idempotency_key: cleanKey,
+    created_at: new Date().toISOString(),
+  });
   writeLocalDb(db);
   return patient.amount_owed;
 }
@@ -1094,6 +1137,8 @@ export interface CheckoutPayload {
   patientName: string;
   doctorName: string;
   paymentMethod: PaymentMethod;
+  amountPaid: number;
+  idempotencyKey?: string;
 }
 
 const MAX_RECEIPT_RETRY_ATTEMPTS = 3;
@@ -1113,8 +1158,9 @@ export async function completeSale(payload: CheckoutPayload): Promise<Sale> {
     throw new Error('Your cart is empty.');
   }
 
-  // Client-side guard (also enforced server-side in Postgres RPC)
+  // Client-side guard (also strictly enforced server-side in Postgres RPC)
   const tabletsRequestedByMed = new Map<string, number>();
+  let clientExpectedTotal = 0;
   for (const item of payload.cart) {
     if (getExpiryStatus(item.medicine.expiry_date) === 'expired') {
       throw new Error(`Expired! Cannot sell ${item.medicine.name}`);
@@ -1130,6 +1176,10 @@ export async function completeSale(payload: CheckoutPayload): Promise<Sale> {
         `Only ${item.medicine.stock_quantity} left in stock for ${item.medicine.name}.`
       );
     }
+    const unitPrice = item.unit_price ?? item.medicine.selling_price;
+    clientExpectedTotal = roundCurrency(
+      clientExpectedTotal + roundCurrency(unitPrice * item.quantity)
+    );
   }
 
   const hasRx = payload.cart.some((item) => item.medicine.requires_prescription);
@@ -1137,10 +1187,18 @@ export async function completeSale(payload: CheckoutPayload): Promise<Sale> {
     throw new Error('Prescription medicine requires Patient Name and Doctor Name.');
   }
 
-  if (payload.paymentMethod === 'Credit' && !payload.patientId) {
-    throw new Error('Please choose a customer for a credit sale.');
+  const paymentCheck = validateCheckoutPayment({
+    totalPayable: clientExpectedTotal,
+    paymentMethod: payload.paymentMethod,
+    amountPaid: payload.amountPaid,
+    hasCustomer: Boolean(payload.patientId),
+  });
+  if (!paymentCheck.valid || paymentCheck.normalizedAmountPaid === null) {
+    throw new Error(paymentCheck.errorMessage);
   }
 
+  const normalizedAmountPaid = paymentCheck.normalizedAmountPaid;
+  const cleanIdemKey = payload.idempotencyKey?.trim() || null;
   let receiptNumber = generateReceiptNumber();
 
   if (isSupabaseConfigured && supabase) {
@@ -1170,6 +1228,8 @@ export async function completeSale(payload: CheckoutPayload): Promise<Sale> {
         p_doctor_name: resolvedDoctorName,
         p_payment_method: payload.paymentMethod,
         p_items: rpcItems,
+        p_amount_paid: normalizedAmountPaid,
+        p_idempotency_key: cleanIdemKey,
       });
 
       if (!rpcError) {
@@ -1226,6 +1286,7 @@ export async function completeSale(payload: CheckoutPayload): Promise<Sale> {
       status: s.status === 'voided' ? 'voided' : 'completed',
       void_reason: s.void_reason ?? '',
       voided_at: s.voided_at ?? null,
+      idempotency_key: s.idempotency_key ?? null,
       created_at: s.created_at,
       items: (itemsRes.data ?? []).map((row) => ({
         id: row.id,
@@ -1248,6 +1309,70 @@ export async function completeSale(payload: CheckoutPayload): Promise<Sale> {
   }
 
   const db = readLocalDb();
+  const isCredit = payload.paymentMethod === 'Credit';
+
+  if (cleanIdemKey) {
+    const existingSale = db.sales.find((s) => s.idempotency_key === cleanIdemKey);
+    if (existingSale) {
+      const existingInitialPaid = isCredit
+        ? (db.credit_payments ?? []).find(
+            (cp) =>
+              cp.sale_id === existingSale.id &&
+              cp.payment_type === 'initial_credit_payment'
+          )?.amount ?? 0
+        : existingSale.total_amount;
+      if (
+        existingSale.payment_method !== payload.paymentMethod ||
+        existingSale.patient_id !== payload.patientId ||
+        existingInitialPaid !== normalizedAmountPaid
+      ) {
+        throw new Error(
+          'Idempotency key conflict: this checkout key was already used for a different sale.'
+        );
+      }
+      return existingSale;
+    }
+  }
+
+  // Validate against authoritative local DB records BEFORE mutating stock or credit
+  const localRequestedByMed = new Map<string, number>();
+  let authoritativeTotal = 0;
+  for (const cartItem of payload.cart) {
+    const med = db.medicines.find((m) => m.id === cartItem.medicine.id);
+    if (!med) throw new Error(`Medicine not found: ${cartItem.medicine.name}`);
+    if (getExpiryStatus(med.expiry_date) === 'expired') {
+      throw new Error(`Expired! Cannot sell ${med.name}`);
+    }
+    const tabletsToDeduct = cartItem.quantity * (cartItem.tablets_per_unit ?? 1);
+    const totalUsed = (localRequestedByMed.get(med.id) ?? 0) + tabletsToDeduct;
+    localRequestedByMed.set(med.id, totalUsed);
+    if (med.stock_quantity < totalUsed) {
+      throw new Error(`Only ${med.stock_quantity} left in stock for ${med.name}.`);
+    }
+    const unitPrice = cartItem.unit_price ?? med.selling_price;
+    authoritativeTotal = roundCurrency(
+      authoritativeTotal + roundCurrency(unitPrice * cartItem.quantity)
+    );
+  }
+
+  const localPaymentCheck = validateCheckoutPayment({
+    totalPayable: authoritativeTotal,
+    paymentMethod: payload.paymentMethod,
+    amountPaid: normalizedAmountPaid,
+    hasCustomer: Boolean(payload.patientId),
+  });
+  if (!localPaymentCheck.valid || localPaymentCheck.normalizedAmountPaid === null) {
+    throw new Error(localPaymentCheck.errorMessage);
+  }
+
+  let matchedPatient: Patient | undefined;
+  if (payload.patientId) {
+    matchedPatient = db.patients.find((p) => p.id === payload.patientId);
+    if (!matchedPatient) throw new Error('Selected customer not found.');
+  } else if (isCredit) {
+    throw new Error('Please select or add a customer for a credit sale.');
+  }
+
   while (db.sales.some((s) => s.receipt_number === receiptNumber)) {
     receiptNumber = generateReceiptNumber();
   }
@@ -1258,23 +1383,15 @@ export async function completeSale(payload: CheckoutPayload): Promise<Sale> {
   const saleItems: SaleItem[] = [];
 
   for (const cartItem of payload.cart) {
-    const med = db.medicines.find((m) => m.id === cartItem.medicine.id);
-    if (!med) throw new Error(`Medicine not found: ${cartItem.medicine.name}`);
-    if (getExpiryStatus(med.expiry_date) === 'expired') {
-      throw new Error(`Expired! Cannot sell ${med.name}`);
-    }
+    const med = db.medicines.find((m) => m.id === cartItem.medicine.id)!;
     const tabletsToDeduct = cartItem.quantity * (cartItem.tablets_per_unit ?? 1);
-    if (med.stock_quantity < tabletsToDeduct) {
-      throw new Error(`Only ${med.stock_quantity} left in stock for ${med.name}.`);
-    }
-
     const unitPrice = cartItem.unit_price ?? med.selling_price;
-    const lineTotal = Number((unitPrice * cartItem.quantity).toFixed(2));
-    const lineProfit = Number(
-      ((unitPrice - med.cost_price * (cartItem.tablets_per_unit ?? 1)) * cartItem.quantity).toFixed(2)
+    const lineTotal = roundCurrency(unitPrice * cartItem.quantity);
+    const lineProfit = roundCurrency(
+      (unitPrice - med.cost_price * (cartItem.tablets_per_unit ?? 1)) * cartItem.quantity
     );
-    totalAmount = Number((totalAmount + lineTotal).toFixed(2));
-    totalProfit = Number((totalProfit + lineProfit).toFixed(2));
+    totalAmount = roundCurrency(totalAmount + lineTotal);
+    totalProfit = roundCurrency(totalProfit + lineProfit);
     itemsCount += cartItem.quantity;
 
     const saleItemId = randomId('si');
@@ -1316,19 +1433,39 @@ export async function completeSale(payload: CheckoutPayload): Promise<Sale> {
       dosage_instruction: cartItem.dosage_instruction.trim(),
       quantity: cartItem.quantity,
       unit_price: unitPrice,
-      unit_cost: Number((med.cost_price * (cartItem.tablets_per_unit ?? 1)).toFixed(2)),
+      unit_cost: roundCurrency(med.cost_price * (cartItem.tablets_per_unit ?? 1)),
       line_total: lineTotal,
       requires_prescription: med.requires_prescription,
     });
   }
 
-  const isCredit = payload.paymentMethod === 'Credit';
   let patientName = payload.patientName.trim() || 'Walk-in Customer';
-  if (isCredit && payload.patientId) {
-    const patient = db.patients.find((p) => p.id === payload.patientId);
-    if (!patient) throw new Error('Selected customer not found.');
-    patientName = patient.name;
-    patient.amount_owed = Number((patient.amount_owed + totalAmount).toFixed(2));
+  const creditPaid = isCredit ? localPaymentCheck.normalizedAmountPaid : totalAmount;
+  const outstandingBalance = isCredit ? localPaymentCheck.outstandingBalance : 0;
+
+  if (isCredit && matchedPatient) {
+    patientName = matchedPatient.name;
+    if (outstandingBalance > 0) {
+      matchedPatient.amount_owed = roundCurrency(
+        matchedPatient.amount_owed + outstandingBalance
+      );
+    }
+    if (creditPaid > 0) {
+      db.credit_payments = db.credit_payments ?? [];
+      db.credit_payments.unshift({
+        id: randomId('cp'),
+        user_id: 'local-pharmacist-1',
+        patient_id: matchedPatient.id,
+        sale_id: saleId,
+        amount: creditPaid,
+        payment_type: 'initial_credit_payment',
+        notes: `Initial payment for ${receiptNumber}`,
+        idempotency_key: `sale_initial_credit_payment:${saleId}`,
+        created_at: new Date().toISOString(),
+      });
+    }
+  } else if (matchedPatient && !payload.patientName.trim()) {
+    patientName = matchedPatient.name;
   }
 
   const createdSale: Sale = {
@@ -1339,13 +1476,14 @@ export async function completeSale(payload: CheckoutPayload): Promise<Sale> {
     doctor_name: payload.doctorName.trim(),
     payment_method: payload.paymentMethod,
     is_credit: isCredit,
-    credit_paid: isCredit ? 0 : totalAmount,
+    credit_paid: creditPaid,
     total_amount: totalAmount,
     total_profit: totalProfit,
     items_count: itemsCount,
     status: 'completed',
     void_reason: '',
     voided_at: null,
+    idempotency_key: cleanIdemKey,
     created_at: new Date().toISOString(),
     items: saleItems,
   };

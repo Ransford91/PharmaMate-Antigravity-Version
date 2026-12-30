@@ -149,7 +149,8 @@ export function registerSupabaseMockHooks() {
       if (
         (specifier === './format' ||
           specifier === './localSeed' ||
-          specifier === './batchFoundation') &&
+          specifier === './batchFoundation' ||
+          specifier === './checkoutPayment') &&
         parent.includes('/src/lib/')
       ) {
         const resolved = path.join(
