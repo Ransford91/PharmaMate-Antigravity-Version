@@ -30,10 +30,10 @@ import { useTheme } from '../context/ThemeContext';
 import {
   formatGHS,
   getExpiryStatus,
-  getStartOfWeek,
   isLowStock,
   isSameLocalDay,
 } from '../lib/format';
+import { buildWeeklyTopSellingMedicines } from '../lib/salesAnalytics';
 import type { Medicine, PharmacyProfile, Sale } from '../types';
 import type { InventoryAlertFilter } from './InventoryPage';
 
@@ -124,29 +124,9 @@ export function DashboardPage({
       ...expiredMeds.map((m) => m.id),
     ]).size;
 
-    // Top 5 selling medicines this week
-    const weekStart = getStartOfWeek(now);
-    const medTotals = new Map<
-      string,
-      { name: string; quantity: number; revenue: number }
-    >();
-    for (const sale of activeSales) {
-      if (new Date(sale.created_at) < weekStart) continue;
-      for (const item of sale.items) {
-        const key = item.medicine_name.toLowerCase();
-        const prev = medTotals.get(key) ?? {
-          name: item.medicine_name,
-          quantity: 0,
-          revenue: 0,
-        };
-        prev.quantity += item.quantity;
-        prev.revenue += item.line_total;
-        medTotals.set(key, prev);
-      }
-    }
-    const topFive = Array.from(medTotals.values())
-      .sort((a, b) => b.quantity - a.quantity || b.revenue - a.revenue)
-      .slice(0, 5);
+    // MEDIUM-1: Top 5 selling medicines this week using consistent base units
+    // (units_deducted for strips/packs, quantity for tablets/items).
+    const topFive = buildWeeklyTopSellingMedicines(activeSales, now, 5);
     const topQtyMax = topFive[0]?.quantity ?? 1;
     const topFiveUnitsTotal = topFive.reduce((sum, item) => sum + item.quantity, 0);
 

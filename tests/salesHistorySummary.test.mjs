@@ -12,12 +12,14 @@ const rootDir = path.resolve(__dirname, '..');
 registerHooks({
   resolve(specifier, context, nextResolve) {
     if (
-      specifier === './format' &&
+      (specifier === './format' || specifier === './breakBulk') &&
       context.parentURL &&
       context.parentURL.includes('/src/lib/')
     ) {
       return {
-        url: pathToFileURL(path.join(rootDir, 'src', 'lib', 'format.ts')).href,
+        url: pathToFileURL(
+          path.join(rootDir, 'src', 'lib', `${specifier.slice(2)}.ts`)
+        ).href,
         shortCircuit: true,
       };
     }

@@ -25,6 +25,12 @@ export interface MedicineUpdateOptions {
    * and must not be overwritten by metadata edits.
    */
   lockBatchFields?: boolean;
+  /**
+   * When Break-Bulk pricing & cost are managed atomically via
+   * configure_medicine_break_bulk(), omit selling_price and cost_price from
+   * direct metadata updates so the RPC remains the single source of truth.
+   */
+  omitPriceAndCost?: boolean;
 }
 
 export function classifyBatchFoundationError(
@@ -76,12 +82,15 @@ export function buildMedicineUpdatePayload(
     brand: input.brand.trim(),
     category: input.category,
     strength: input.strength.trim(),
-    selling_price: input.selling_price,
-    cost_price: input.cost_price,
     supplier_id: input.supplier_id,
     supplier_name: input.supplier_name.trim(),
     requires_prescription: input.requires_prescription,
   };
+
+  if (!options.omitPriceAndCost) {
+    payload.selling_price = input.selling_price;
+    payload.cost_price = input.cost_price;
+  }
 
   if (!options.lockBatchFields) {
     payload.batch_number = input.batch_number.trim();

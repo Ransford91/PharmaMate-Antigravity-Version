@@ -23,6 +23,8 @@ export type PaymentMethod = StandardPaymentMethod | 'Credit';
 
 export type ExpiryStatus = 'expired' | 'expiring' | 'ok';
 
+export type SaleUnitType = 'item' | 'tablet' | 'strip' | 'pack';
+
 export interface PharmacyProfile {
   id: string;
   pharmacy_name: string;
@@ -56,6 +58,13 @@ export interface Medicine {
   supplier_id: string | null;
   supplier_name: string;
   requires_prescription: boolean;
+  break_bulk?: boolean;
+  units_per_pack?: number | null;
+  tablets_per_strip?: number | null;
+  pack_price?: number | null;
+  strip_price?: number | null;
+  tablet_price?: number | null;
+  pack_cost?: number | null;
   is_archived?: boolean;
   archived_at?: string | null;
   archived_reason?: string;
@@ -85,8 +94,11 @@ export interface SaleItem {
   quantity: number;
   unit_price: number;
   unit_cost: number;
+  cost_total?: number | null;
   line_total: number;
   requires_prescription: boolean;
+  unit_type?: SaleUnitType;
+  units_deducted?: number;
 }
 
 export type SaleStatus = 'completed' | 'voided';
@@ -174,6 +186,8 @@ export interface MedicineBatch {
   quantity_received: number;
   quantity_remaining: number;
   unit_cost: number;
+  total_acquisition_cost?: number | null;
+  cost_remaining?: number | null;
   selling_price: number;
   supplier_id: string | null;
   supplier_name: string;

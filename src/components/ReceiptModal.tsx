@@ -10,6 +10,7 @@ import {
   RotateCcw,
   X,
 } from 'lucide-react';
+import { formatSaleUnitWord, roundMoney } from '../lib/breakBulk';
 import {
   buildReceiptWhatsAppText,
   buildWhatsAppUrl,
@@ -291,7 +292,28 @@ function ReceiptDocument({ sale, profile, isPrint = false }: ReceiptDocumentProp
                       isPrint ? 'text-slate-600' : 'text-slate-500 dark:text-slate-400'
                     }`}
                   >
-                    {item.quantity} × {formatGHS(item.unit_price)}
+                    {item.unit_type && item.unit_type !== 'item' ? (
+                      roundMoney(item.quantity * item.unit_price) !== roundMoney(item.line_total) ? (
+                        <>
+                          {item.quantity} {formatSaleUnitWord(item.unit_type, item.quantity)}{' '}
+                          (split batch portion)
+                        </>
+                      ) : (
+                        <>
+                          {item.quantity} {formatSaleUnitWord(item.unit_type, item.quantity)} ×{' '}
+                          {formatGHS(item.unit_price)}
+                          {(item.unit_type === 'strip' || item.unit_type === 'pack') &&
+                          typeof item.units_deducted === 'number' &&
+                          item.units_deducted > 0
+                            ? ` (${item.units_deducted} ${item.units_deducted === 1 ? 'tablet' : 'tablets'})`
+                            : ''}
+                        </>
+                      )
+                    ) : (
+                      <>
+                        {item.quantity} × {formatGHS(item.unit_price)}
+                      </>
+                    )}
                   </p>
                 </div>
                 <p

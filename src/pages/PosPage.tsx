@@ -25,7 +25,7 @@ import { useNotifications } from '../context/NotificationContext';
 import {
   formatShortGHS,
   formatTabletsPerStrip,
-  getBreakBulkConfig,
+  getBreakBulkConfigForMedicine,
   type BreakBulkConfig,
   type BreakBulkSellOption,
 } from '../lib/breakBulk';
@@ -213,7 +213,7 @@ export function PosPage({
       }
 
       // Break Bulk: open the 3-option "How are you selling?" modal
-      const bulkConfig = getBreakBulkConfig(med.id);
+      const bulkConfig = getBreakBulkConfigForMedicine(med);
       if (bulkConfig) {
         const remainingTablets = med.stock_quantity - getTabletsUsedInCart(med.id);
         if (remainingTablets <= 0) {
@@ -1140,7 +1140,7 @@ export function PosPage({
                 const outOfStock = med.stock_quantity <= 0;
                 const qtyInCart = cartQtyByMedicineId.get(med.id) ?? 0;
                 const inCart = qtyInCart > 0;
-                const bulkConfig = getBreakBulkConfig(med.id);
+                const bulkConfig = getBreakBulkConfigForMedicine(med);
 
                 return (
                   <button
