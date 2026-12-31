@@ -34,11 +34,13 @@ import { createSeedDatabase, type LocalDatabase } from './localSeed';
 import { isSupabaseConfigured, supabase } from './supabase';
 
 /**
- * Intentional checkout safety guard for Strip/Pack sales against Supabase.
- * MUST remain false until V2_03_03_break_bulk_support.sql is approved,
- * backed up, and applied to production (oguhlmgkkvmnifoclkfl).
+ * Checkout feature flag for Strip/Pack sales against Supabase.
+ * Enabled after V2_03_03_break_bulk_support.sql was applied to production
+ * (oguhlmgkkvmnifoclkfl). Individual medicines must still have break_bulk = true
+ * persisted in Supabase, and callers/tests may still pass
+ * `{ allowSupabaseBreakBulk: false }` as an explicit kill-switch override.
  */
-export const SUPABASE_BREAK_BULK_CHECKOUT_ENABLED = false;
+export const SUPABASE_BREAK_BULK_CHECKOUT_ENABLED = true;
 
 export const STRIP_PACK_MIGRATION_GUARD_MESSAGE =
   'Selling by Strip or Pack needs a quick Supabase database update first so receipts and stock stay accurate. Single tablets work now — ask me when you are ready to update Supabase.';

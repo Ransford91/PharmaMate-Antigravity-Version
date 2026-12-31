@@ -466,12 +466,12 @@ test('4. configureMedicineBreakBulk calls exact 8-arg Supabase RPC and surfaces 
 });
 
 // ============================================================================
-// 5. Active Supabase Strip/Pack Checkout Guard & Post-Migration RPC Payload
+// 5. Supabase Strip/Pack Checkout Activation, Default RPC Payload & Kill-Switch
 // ============================================================================
 
-test('5. Supabase Strip/Pack checkout guard remains ACTIVE by default and blocks before any RPC call', async () => {
+test('5. Supabase Strip/Pack checkout is ENABLED by default, sends exact V2.03.03 RPC payloads, and preserves kill-switch and unconfigured-medicine guards', async () => {
   const store = await loadStore('supabase');
-  assert.equal(store.SUPABASE_BREAK_BULK_CHECKOUT_ENABLED, false);
+  assert.equal(store.SUPABASE_BREAK_BULK_CHECKOUT_ENABLED, true);
 
   const med = {
     id: 'med-bb-1',
@@ -482,7 +482,7 @@ test('5. Supabase Strip/Pack checkout guard remains ACTIVE by default and blocks
     strength: '80/480mg',
     selling_price: 1.5,
     cost_price: 0.5,
-    stock_quantity: 100,
+    stock_quantity: 200,
     batch_number: 'BN-1',
     expiry_date: '2028-12-31',
     supplier_id: null,
@@ -497,43 +497,21 @@ test('5. Supabase Strip/Pack checkout guard remains ACTIVE by default and blocks
     created_at: '2026-12-01T00:00:00Z',
   };
 
-  // Strip blocked while guard is active
-  await assert.rejects(
-    () =>
-      store.completeSale({
-        cart: [
-          {
-            medicine: med,
-            quantity: 1,
-            dosage_instruction: '',
-            sell_unit: 'strip',
-            unit_label: '1 Strip (10)',
-            unit_price: 10,
-            tablets_per_unit: 10,
-          },
-        ],
-        patientId: null,
-        patientName: 'Walk-in Customer',
-        doctorName: '',
-        paymentMethod: 'Cash',
-        amountPaid: 10,
-      }),
-    (err) => err instanceof Error && err.message === store.STRIP_PACK_MIGRATION_GUARD_MESSAGE
-  );
-  assert.equal(mockState.rpcCalls.length, 0);
+  let activeMockSale = {
+    saleId: 'sale-bb-supa-strip',
+    receiptNumber: 'PM-20261231-STRP',
+    unitType: 'strip',
+    unitsDeducted: 10,
+    unitPrice: 10,
+    totalAmount: 10,
+    totalProfit: 5,
+    costTotal: 5,
+  };
 
-  // Post-migration RPC payload verification (with explicit test override)
   mockState.rpcHandler = async (name) => {
     if (name === 'complete_sale') {
       return {
-        data: {
-          sale_id: 'sale-bb-supa-1',
-          receipt_number: 'PM-20261230-BB01',
-          total_amount: 10,
-          total_profit: 5,
-          items_count: 1,
-          created_at: '2026-12-30T12:00:00Z',
-        },
+        data: activeMockSale.saleId,
         error: null,
       };
     }
@@ -542,8 +520,8 @@ test('5. Supabase Strip/Pack checkout guard remains ACTIVE by default and blocks
   mockState.tableHandler = async (ctx) => {
     const mockSaleItems = [
       {
-        id: 'si-1',
-        sale_id: 'sale-bb-supa-1',
+        id: `si-${activeMockSale.unitType}`,
+        sale_id: activeMockSale.saleId,
         medicine_id: 'med-bb-1',
         medicine_name: 'Lonart DS',
         generic_name: 'Artemether + Lumefantrine',
@@ -553,32 +531,33 @@ test('5. Supabase Strip/Pack checkout guard remains ACTIVE by default and blocks
         batch_id: 'batch-1',
         dosage_instruction: '1 tab 2x daily',
         quantity: 1,
-        unit_type: 'strip',
-        units_deducted: 10,
-        unit_price: 10,
-        unit_cost: 0.5,
-        line_total: 10,
+        unit_type: activeMockSale.unitType,
+        units_deducted: activeMockSale.unitsDeducted,
+        unit_price: activeMockSale.unitPrice,
+        unit_cost: activeMockSale.costTotal,
+        cost_total: activeMockSale.costTotal,
+        line_total: activeMockSale.totalAmount,
         requires_prescription: false,
       },
     ];
     if (ctx.table === 'sales') {
       return {
         data: {
-          id: 'sale-bb-supa-1',
-          receipt_number: 'PM-20261230-BB01',
+          id: activeMockSale.saleId,
+          receipt_number: activeMockSale.receiptNumber,
           patient_id: null,
           patient_name: 'Walk-in Customer',
           doctor_name: '',
           payment_method: 'Cash',
           is_credit: false,
-          credit_paid: 10,
-          total_amount: 10,
-          total_profit: 5,
+          credit_paid: activeMockSale.totalAmount,
+          total_amount: activeMockSale.totalAmount,
+          total_profit: activeMockSale.totalProfit,
           items_count: 1,
           status: 'completed',
           void_reason: '',
           voided_at: null,
-          created_at: '2026-12-30T12:00:00Z',
+          created_at: '2026-12-31T12:00:00Z',
         },
         error: null,
       };
@@ -589,28 +568,26 @@ test('5. Supabase Strip/Pack checkout guard remains ACTIVE by default and blocks
     return { data: null, error: null };
   };
 
-  const sale = await store.completeSale(
-    {
-      cart: [
-        {
-          medicine: med,
-          quantity: 1,
-          dosage_instruction: '1 tab 2x daily',
-          sell_unit: 'strip',
-          unit_label: '1 Strip (10)',
-          unit_price: 10,
-          tablets_per_unit: 10,
-        },
-      ],
-      patientId: null,
-      patientName: 'Walk-in Customer',
-      doctorName: '',
-      paymentMethod: 'Cash',
-      amountPaid: 10,
-      idempotencyKey: 'sale_bb_test_1',
-    },
-    { allowSupabaseBreakBulk: true }
-  );
+  // 1) Strip checkout WITHOUT any override calls complete_sale with exact 8-arg payload
+  const stripSale = await store.completeSale({
+    cart: [
+      {
+        medicine: med,
+        quantity: 1,
+        dosage_instruction: '1 tab 2x daily',
+        sell_unit: 'strip',
+        unit_label: '1 Strip (10)',
+        unit_price: 10,
+        tablets_per_unit: 10,
+      },
+    ],
+    patientId: null,
+    patientName: 'Walk-in Customer',
+    doctorName: '',
+    paymentMethod: 'Cash',
+    amountPaid: 10,
+    idempotencyKey: 'sale_bb_strip_default_1',
+  });
 
   assert.equal(mockState.rpcCalls.length, 1);
   assert.equal(mockState.rpcCalls[0].name, 'complete_sale');
@@ -624,35 +601,119 @@ test('5. Supabase Strip/Pack checkout guard remains ACTIVE by default and blocks
     'p_payment_method',
     'p_receipt_number',
   ]);
+  assert.equal(mockState.rpcCalls[0].params.p_amount_paid, 10);
+  assert.equal(mockState.rpcCalls[0].params.p_items[0].medicine_id, 'med-bb-1');
+  assert.equal(mockState.rpcCalls[0].params.p_items[0].quantity, 1);
   assert.equal(mockState.rpcCalls[0].params.p_items[0].unit_type, 'strip');
-  assert.equal(sale.items[0].unit_type, 'strip');
-  assert.equal(sale.items[0].units_deducted, 10);
+  assert.equal(mockState.rpcCalls[0].params.p_items[0].dosage_instruction, '1 tab 2x daily');
+  assert.equal(stripSale.items[0].unit_type, 'strip');
+  assert.equal(stripSale.items[0].units_deducted, 10);
 
-  // Rejects Strip checkout if medicine.break_bulk is false in DB
-  await assert.rejects(
-    () =>
-      store.completeSale(
-        {
+  // 2) Pack checkout WITHOUT any override calls complete_sale with exact 8-arg payload
+  activeMockSale = {
+    saleId: 'sale-bb-supa-pack',
+    receiptNumber: 'PM-20261231-PACK',
+    unitType: 'pack',
+    unitsDeducted: 100,
+    unitPrice: 80,
+    totalAmount: 80,
+    totalProfit: 30,
+    costTotal: 50,
+  };
+
+  const packSale = await store.completeSale({
+    cart: [
+      {
+        medicine: med,
+        quantity: 1,
+        dosage_instruction: 'Complete course',
+        sell_unit: 'pack',
+        unit_label: '1 Pack (100)',
+        unit_price: 80,
+        tablets_per_unit: 100,
+      },
+    ],
+    patientId: null,
+    patientName: 'Walk-in Customer',
+    doctorName: '',
+    paymentMethod: 'Cash',
+    amountPaid: 80,
+    idempotencyKey: 'sale_bb_pack_default_1',
+  });
+
+  assert.equal(mockState.rpcCalls.length, 2);
+  assert.equal(mockState.rpcCalls[1].name, 'complete_sale');
+  assert.deepEqual(Object.keys(mockState.rpcCalls[1].params).sort(), [
+    'p_amount_paid',
+    'p_doctor_name',
+    'p_idempotency_key',
+    'p_items',
+    'p_patient_id',
+    'p_patient_name',
+    'p_payment_method',
+    'p_receipt_number',
+  ]);
+  assert.equal(mockState.rpcCalls[1].params.p_amount_paid, 80);
+  assert.equal(mockState.rpcCalls[1].params.p_items[0].medicine_id, 'med-bb-1');
+  assert.equal(mockState.rpcCalls[1].params.p_items[0].quantity, 1);
+  assert.equal(mockState.rpcCalls[1].params.p_items[0].unit_type, 'pack');
+  assert.equal(packSale.items[0].unit_type, 'pack');
+  assert.equal(packSale.items[0].units_deducted, 100);
+
+  // 3) Explicit kill-switch override { allowSupabaseBreakBulk: false } still blocks BEFORE any RPC call
+  for (const unit of ['strip', 'pack']) {
+    await assert.rejects(
+      () =>
+        store.completeSale(
+          {
+            cart: [
+              {
+                medicine: med,
+                quantity: 1,
+                dosage_instruction: '',
+                sell_unit: unit,
+                unit_price: unit === 'pack' ? 80 : 10,
+                tablets_per_unit: unit === 'pack' ? 100 : 10,
+              },
+            ],
+            patientId: null,
+            patientName: 'Walk-in Customer',
+            doctorName: '',
+            paymentMethod: 'Cash',
+            amountPaid: unit === 'pack' ? 80 : 10,
+          },
+          { allowSupabaseBreakBulk: false }
+        ),
+      (err) => err instanceof Error && err.message === store.STRIP_PACK_MIGRATION_GUARD_MESSAGE
+    );
+  }
+  assert.equal(mockState.rpcCalls.length, 2);
+
+  // 4) Unconfigured medicines (break_bulk: false in DB) remain blocked BEFORE any RPC call
+  for (const unit of ['strip', 'pack']) {
+    await assert.rejects(
+      () =>
+        store.completeSale({
           cart: [
             {
               medicine: { ...med, break_bulk: false },
               quantity: 1,
               dosage_instruction: '',
-              sell_unit: 'strip',
-              unit_price: 10,
-              tablets_per_unit: 10,
+              sell_unit: unit,
+              unit_price: unit === 'pack' ? 80 : 10,
+              tablets_per_unit: unit === 'pack' ? 100 : 10,
             },
           ],
           patientId: null,
           patientName: 'Walk-in Customer',
           doctorName: '',
           paymentMethod: 'Cash',
-          amountPaid: 10,
-        },
-        { allowSupabaseBreakBulk: true }
-      ),
-    /not configured for strip selling/i
-  );
+          amountPaid: unit === 'pack' ? 80 : 10,
+        }),
+      new RegExp(`not configured for ${unit} selling`, 'i')
+    );
+  }
+  assert.equal(mockState.rpcCalls.length, 2);
 });
 
 // ============================================================================
