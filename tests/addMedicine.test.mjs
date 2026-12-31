@@ -61,7 +61,8 @@ registerHooks({
       (specifier === './format' ||
         specifier === './localSeed' ||
         specifier === './batchFoundation' ||
-        specifier === './checkoutPayment') &&
+        specifier === './checkoutPayment' ||
+        specifier === './breakBulk') &&
       context.parentURL &&
       context.parentURL.includes('/src/lib/')
     ) {

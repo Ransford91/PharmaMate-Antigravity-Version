@@ -8,6 +8,7 @@ import {
   type PharmacyProfile,
   type Sale,
   type SaleItem,
+  type SaleUnitType,
   type StockMovement,
   type StockMovementType,
   type Supplier,
@@ -20,6 +21,10 @@ import {
   type MedicineUpdateOptions,
 } from './batchFoundation';
 import {
+  type BreakBulkValidationInput,
+  validateBreakBulkInputs,
+} from './breakBulk';
+import {
   parsePaymentAmount,
   roundCurrency,
   validateCheckoutPayment,
@@ -27,6 +32,66 @@ import {
 import { generateReceiptNumber, getExpiryStatus } from './format';
 import { createSeedDatabase, type LocalDatabase } from './localSeed';
 import { isSupabaseConfigured, supabase } from './supabase';
+
+/**
+ * Intentional checkout safety guard for Strip/Pack sales against Supabase.
+ * MUST remain false until V2_03_03_break_bulk_support.sql is approved,
+ * backed up, and applied to production (oguhlmgkkvmnifoclkfl).
+ */
+export const SUPABASE_BREAK_BULK_CHECKOUT_ENABLED = false;
+
+export const STRIP_PACK_MIGRATION_GUARD_MESSAGE =
+  'Selling by Strip or Pack needs a quick Supabase database update first so receipts and stock stay accurate. Single tablets work now — ask me when you are ready to update Supabase.';
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function mapMedicineRow(row: any): Medicine {
+  return {
+    id: String(row.id),
+    name: String(row.name),
+    generic_name: String(row.generic_name ?? ''),
+    brand: String(row.brand ?? ''),
+    category: row.category as Medicine['category'],
+    strength: String(row.strength ?? ''),
+    selling_price: Number(row.selling_price),
+    cost_price: Number(row.cost_price ?? 0),
+    stock_quantity: Number(row.stock_quantity),
+    batch_number: String(row.batch_number ?? ''),
+    expiry_date: String(row.expiry_date ?? ''),
+    supplier_id: (row.supplier_id as string | null) ?? null,
+    supplier_name: String(row.supplier_name ?? ''),
+    requires_prescription: Boolean(row.requires_prescription),
+    break_bulk: Boolean(row.break_bulk),
+    units_per_pack:
+      row.units_per_pack !== null && row.units_per_pack !== undefined
+        ? Number(row.units_per_pack)
+        : null,
+    tablets_per_strip:
+      row.tablets_per_strip !== null && row.tablets_per_strip !== undefined
+        ? Number(row.tablets_per_strip)
+        : null,
+    pack_price:
+      row.pack_price !== null && row.pack_price !== undefined
+        ? Number(row.pack_price)
+        : null,
+    strip_price:
+      row.strip_price !== null && row.strip_price !== undefined
+        ? Number(row.strip_price)
+        : null,
+    tablet_price:
+      row.tablet_price !== null && row.tablet_price !== undefined
+        ? Number(row.tablet_price)
+        : null,
+    pack_cost:
+      row.pack_cost !== null && row.pack_cost !== undefined
+        ? Number(row.pack_cost)
+        : null,
+    is_archived: Boolean(row.is_archived),
+    archived_at: (row.archived_at as string | null) ?? null,
+    archived_reason: String(row.archived_reason ?? ''),
+    created_at: String(row.created_at),
+    updated_at: row.updated_at ? String(row.updated_at) : undefined,
+  };
+}
 
 const LOCAL_DB_KEY = 'pharmamate_pos_local_db_v1';
 const LOCAL_SESSION_KEY = 'pharmamate_pos_local_session_v1';
@@ -241,8 +306,17 @@ export async function loadWorkspaceData(userId: string): Promise<PharmacyWorkspa
         quantity: Number(row.quantity),
         unit_price: Number(row.unit_price),
         unit_cost: Number(row.unit_cost),
+        cost_total:
+          row.cost_total !== null && row.cost_total !== undefined
+            ? Number(row.cost_total)
+            : null,
         line_total: Number(row.line_total),
         requires_prescription: Boolean(row.requires_prescription),
+        unit_type: (row.unit_type as SaleUnitType | undefined) ?? 'item',
+        units_deducted:
+          row.units_deducted !== null && row.units_deducted !== undefined
+            ? Number(row.units_deducted)
+            : Number(row.quantity),
       };
       const existing = itemsBySaleId.get(item.sale_id) ?? [];
       existing.push(item);
@@ -268,27 +342,9 @@ export async function loadWorkspaceData(userId: string): Promise<PharmacyWorkspa
       items: itemsBySaleId.get(row.id) ?? [],
     }));
 
-    const medicines: Medicine[] = (medicinesRes.data ?? []).map((row) => ({
-      id: row.id,
-      name: row.name,
-      generic_name: row.generic_name,
-      brand: row.brand ?? '',
-      category: row.category,
-      strength: row.strength ?? '',
-      selling_price: Number(row.selling_price),
-      cost_price: Number(row.cost_price ?? 0),
-      stock_quantity: Number(row.stock_quantity),
-      batch_number: row.batch_number,
-      expiry_date: row.expiry_date,
-      supplier_id: row.supplier_id,
-      supplier_name: row.supplier_name ?? '',
-      requires_prescription: Boolean(row.requires_prescription),
-      is_archived: Boolean(row.is_archived),
-      archived_at: row.archived_at ?? null,
-      archived_reason: row.archived_reason ?? '',
-      created_at: row.created_at,
-      updated_at: row.updated_at,
-    }));
+    const medicines: Medicine[] = (medicinesRes.data ?? []).map((row) =>
+      mapMedicineRow(row)
+    );
 
     const suppliers: Supplier[] = (suppliersRes.data ?? []).map((row) => ({
       id: row.id,
@@ -447,28 +503,7 @@ export async function addMedicine(
     if (!rpcData || typeof rpcData !== 'object') {
       throw new Error('Medicine creation did not return the saved medicine record.');
     }
-    const row = rpcData as Record<string, unknown>;
-    return {
-      id: String(row.id),
-      name: String(row.name),
-      generic_name: String(row.generic_name ?? ''),
-      brand: String(row.brand ?? ''),
-      category: row.category as Medicine['category'],
-      strength: String(row.strength ?? ''),
-      selling_price: Number(row.selling_price),
-      cost_price: Number(row.cost_price ?? 0),
-      stock_quantity: Number(row.stock_quantity),
-      batch_number: String(row.batch_number ?? ''),
-      expiry_date: String(row.expiry_date ?? ''),
-      supplier_id: (row.supplier_id as string | null) ?? null,
-      supplier_name: String(row.supplier_name ?? ''),
-      requires_prescription: Boolean(row.requires_prescription),
-      is_archived: Boolean(row.is_archived),
-      archived_at: (row.archived_at as string | null) ?? null,
-      archived_reason: String(row.archived_reason ?? ''),
-      created_at: String(row.created_at),
-      updated_at: row.updated_at ? String(row.updated_at) : undefined,
-    };
+    return mapMedicineRow(rpcData);
   }
 
   const db = readLocalDb();
@@ -604,13 +639,7 @@ export async function updateMedicine(
       .select('*')
       .single();
     if (error) throw new Error(error.message);
-    return {
-      ...data,
-      selling_price: Number(data.selling_price),
-      cost_price: Number(data.cost_price),
-      stock_quantity: Number(data.stock_quantity),
-      requires_prescription: Boolean(data.requires_prescription),
-    };
+    return mapMedicineRow(data);
   }
 
   const db = readLocalDb();
@@ -626,6 +655,12 @@ export async function updateMedicine(
     strength: input.strength.trim(),
     // Preserve aggregate stock on metadata edits; stock changes go through adjustMedicineStock.
     stock_quantity: existing.stock_quantity,
+    selling_price: options.omitPriceAndCost
+      ? existing.selling_price
+      : input.selling_price,
+    cost_price: options.omitPriceAndCost
+      ? existing.cost_price
+      : input.cost_price,
     batch_number: options.lockBatchFields
       ? existing.batch_number
       : input.batch_number.trim(),
@@ -634,6 +669,957 @@ export async function updateMedicine(
     updated_at: new Date().toISOString(),
   };
   db.medicines[idx] = updated;
+  writeLocalDb(db);
+  return updated;
+}
+
+export interface CreateBreakBulkMedicineInput {
+  name: string;
+  generic_name: string;
+  brand: string;
+  category: Medicine['category'];
+  strength: string;
+  stock_quantity: number;
+  batch_number: string;
+  expiry_date: string;
+  supplier_id: string | null;
+  supplier_name: string;
+  requires_prescription: boolean;
+  unitsPerPack: number;
+  tabletsPerStrip: number;
+  packPrice: number;
+  stripPrice: number;
+  tabletPrice: number;
+  packCost: number | null;
+}
+
+/**
+ * H1: Atomic new Break-Bulk medicine creation.
+ * In Supabase mode, executes opening-stock creation AND Break-Bulk setup inside
+ * ONE atomic SECURITY DEFINER RPC (public.create_medicine_with_break_bulk) with
+ * zero fallback to partial two-step writes or direct table INSERTs.
+ */
+export async function addBreakBulkMedicine(
+  input: CreateBreakBulkMedicineInput,
+  idempotencyKey?: string
+): Promise<Medicine> {
+  const unitsPerPack = Number(input.unitsPerPack);
+  const tabletsPerStrip = Number(input.tabletsPerStrip);
+  if (!Number.isInteger(unitsPerPack) || unitsPerPack <= 0) {
+    throw new Error('Tablets in 1 Pack must be a positive whole number.');
+  }
+  if (!Number.isInteger(tabletsPerStrip) || tabletsPerStrip <= 0) {
+    throw new Error('Tablets per Strip must be a positive whole number.');
+  }
+  if (tabletsPerStrip > unitsPerPack || unitsPerPack % tabletsPerStrip !== 0) {
+    throw new Error(
+      `Tablets in 1 Pack (${unitsPerPack}) must divide evenly by Tablets per Strip (${tabletsPerStrip}).`
+    );
+  }
+  const check = validateBreakBulkInputs({
+    packPrice: Number(input.packPrice),
+    tabletsInPack: unitsPerPack,
+    stripsInPack: unitsPerPack / tabletsPerStrip,
+    stripPrice: Number(input.stripPrice),
+    tabletPrice: Number(input.tabletPrice),
+    packCost: input.packCost !== null ? Number(input.packCost) : null,
+  });
+  if (!check.valid) {
+    throw new Error(check.error);
+  }
+
+  const cleanKey = (idempotencyKey ?? '').trim() || createMovementIdempotencyKey('create_med');
+  const cleanName = input.name.trim();
+  const cleanGeneric = input.generic_name.trim();
+  const cleanBrand = input.brand.trim();
+  const cleanStrength = input.strength.trim();
+  const cleanBatch = input.batch_number.trim();
+  const cleanSupplierName = input.supplier_name.trim();
+  const initialStock = Math.max(0, Math.round(Number(input.stock_quantity) || 0));
+
+  if (isSupabaseConfigured && supabase) {
+    const { data, error } = await supabase.rpc('create_medicine_with_break_bulk', {
+      p_name: cleanName,
+      p_generic_name: cleanGeneric,
+      p_brand: cleanBrand,
+      p_category: input.category,
+      p_strength: cleanStrength,
+      p_initial_stock: initialStock,
+      p_batch_number: cleanBatch,
+      p_expiry_date: input.expiry_date,
+      p_supplier_id: input.supplier_id,
+      p_supplier_name: cleanSupplierName,
+      p_requires_prescription: Boolean(input.requires_prescription),
+      p_idempotency_key: cleanKey,
+      p_units_per_pack: unitsPerPack,
+      p_tablets_per_strip: tabletsPerStrip,
+      p_pack_price: roundCurrency(Number(input.packPrice)),
+      p_strip_price: roundCurrency(Number(input.stripPrice)),
+      p_tablet_price: roundCurrency(Number(input.tabletPrice)),
+      p_pack_cost: input.packCost !== null ? roundCurrency(Number(input.packCost)) : null,
+    });
+    if (error) {
+      if (isRpcUnavailableOrSchemaCacheError(error, 'create_medicine_with_break_bulk')) {
+        throw new Error(
+          'Creating Break-Bulk (Strip/Pack) medicines requires the V2.03.03 Supabase database update to be applied first. No medicine was saved.'
+        );
+      }
+      throw new Error(error.message);
+    }
+    if (!data || typeof data !== 'object') {
+      throw new Error('Break-Bulk medicine creation did not return the saved medicine record.');
+    }
+    return mapMedicineRow(data);
+  }
+
+  // Local mode: validate first, check cross-RPC idempotency before creating,
+  // then persist medicine + Break-Bulk atomically (opening batch already holds
+  // per-tablet tabletCost and tabletPrice).
+  const packCostVal = input.packCost !== null ? roundCurrency(Number(input.packCost)) : null;
+  const tabletCost = check.tabletCost ?? 0;
+
+  // HIGH-2: Check local creation snapshots BEFORE calling addMedicine so a key
+  // previously used to create an ordinary medicine can NEVER hijack/mutate it.
+  let keyExistedBefore = false;
+  try {
+    const rawSnap = localStorage.getItem('pharmamate_local_med_create_snapshots_v1');
+    if (rawSnap) {
+      const snaps = JSON.parse(rawSnap) as Array<Record<string, unknown>>;
+      const priorSnap = snaps.find((s) => s.idempotency_key === cleanKey);
+      if (priorSnap) {
+        keyExistedBefore = true;
+        const priorMed = readLocalDb().medicines.find((m) => m.id === priorSnap.medicine_id);
+        if (priorMed && !priorMed.break_bulk) {
+          throw new Error(
+            'Idempotency key conflict: this creation key was already used to create an ordinary medicine.'
+          );
+        }
+      }
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message.includes('Idempotency key conflict')) {
+      throw err;
+    }
+  }
+
+  const created = await addMedicine(
+    {
+      name: cleanName,
+      generic_name: cleanGeneric,
+      brand: cleanBrand,
+      category: input.category,
+      strength: cleanStrength,
+      selling_price: roundCurrency(Number(input.tabletPrice)),
+      cost_price: tabletCost,
+      stock_quantity: initialStock,
+      batch_number: cleanBatch,
+      expiry_date: input.expiry_date,
+      supplier_id: input.supplier_id,
+      supplier_name: cleanSupplierName,
+      requires_prescription: Boolean(input.requires_prescription),
+    },
+    cleanKey
+  );
+
+  if (keyExistedBefore && !created.break_bulk) {
+    throw new Error(
+      'Idempotency key conflict: this creation key was already used to create an ordinary medicine.'
+    );
+  }
+
+  if (created.break_bulk) {
+    const existingPackCost =
+      created.pack_cost !== null && created.pack_cost !== undefined
+        ? roundCurrency(Number(created.pack_cost))
+        : null;
+    if (
+      created.units_per_pack !== unitsPerPack ||
+      created.tablets_per_strip !== tabletsPerStrip ||
+      created.pack_price !== roundCurrency(Number(input.packPrice)) ||
+      created.strip_price !== roundCurrency(Number(input.stripPrice)) ||
+      created.tablet_price !== roundCurrency(Number(input.tabletPrice)) ||
+      existingPackCost !== packCostVal
+    ) {
+      throw new Error(
+        'Idempotency key conflict: this creation key was already used with different Break-Bulk settings.'
+      );
+    }
+    return created;
+  }
+
+  const db = readLocalDb();
+  const med = db.medicines.find((m) => m.id === created.id);
+  if (!med) {
+    throw new Error('Newly created medicine could not be locked for Break-Bulk configuration.');
+  }
+  med.break_bulk = true;
+  med.units_per_pack = unitsPerPack;
+  med.tablets_per_strip = tabletsPerStrip;
+  med.pack_price = roundCurrency(Number(input.packPrice));
+  med.strip_price = roundCurrency(Number(input.stripPrice));
+  med.tablet_price = roundCurrency(Number(input.tabletPrice));
+  med.pack_cost = packCostVal;
+  med.selling_price = med.tablet_price;
+  med.cost_price = tabletCost;
+  med.updated_at = new Date().toISOString();
+
+  if (packCostVal !== null) {
+    const initialAcqCost = roundCurrency((packCostVal * initialStock) / unitsPerPack);
+    db.medicine_batches = db.medicine_batches ?? [];
+    for (const batch of db.medicine_batches) {
+      if (batch.medicine_id === med.id && batch.is_opening_balance) {
+        batch.total_acquisition_cost = initialAcqCost;
+        batch.cost_remaining = initialAcqCost;
+        batch.updated_at = med.updated_at;
+      }
+    }
+  }
+  writeLocalDb(db);
+  return med;
+}
+
+/**
+ * MEDIUM-3: Local simulation parity helper matching PostgreSQL
+ * private.sync_medicine_from_batches(user_id, medicine_id).
+ * Recomputes medicines.stock_quantity = SUM(medicine_batches.quantity_remaining)
+ * and keeps display batch_number / expiry_date aligned with FEFO priority:
+ *   0) open non-expired (earliest expiry)
+ *   1) open expired (earliest expiry)
+ *   2) depleted (most recently created)
+ */
+function syncLocalMedicineFromBatches(db: LocalDatabase, med: Medicine): number {
+  const todayStr = new Date().toISOString().slice(0, 10);
+  const medBatches = (db.medicine_batches ?? []).filter((b) => b.medicine_id === med.id);
+  const totalRemaining = medBatches.reduce((sum, b) => sum + b.quantity_remaining, 0);
+  med.stock_quantity = totalRemaining;
+
+  if (medBatches.length > 0) {
+    const sorted = medBatches.slice().sort((a, b) => {
+      const rank = (x: MedicineBatch) =>
+        x.quantity_remaining > 0 && x.expiry_date >= todayStr
+          ? 0
+          : x.quantity_remaining > 0
+            ? 1
+            : 2;
+      const rDiff = rank(a) - rank(b);
+      if (rDiff !== 0) return rDiff;
+      if (a.quantity_remaining > 0 && b.quantity_remaining > 0) {
+        const expDiff = a.expiry_date.localeCompare(b.expiry_date);
+        if (expDiff !== 0) return expDiff;
+      }
+      const createdDiff = b.created_at.localeCompare(a.created_at);
+      if (createdDiff !== 0) return createdDiff;
+      return a.id.localeCompare(b.id);
+    });
+    med.batch_number = sorted[0].batch_number;
+    med.expiry_date = sorted[0].expiry_date;
+  }
+
+  return totalRemaining;
+}
+
+/**
+ * HIGH-3: Computes added acquisition cost for customer_return and positive
+ * manual_adjustment using the TARGET BATCH'S OWN recorded acquisition cost
+ * basis (never overwriting an older batch's basis with a newer medicine-level
+ * pack_cost after a supplier price increase).
+ * Expects `batchQtyBefore` and `batchCostRemainingBefore` BEFORE quantity delta.
+ */
+function computeLocalBatchOwnedAddedCost(
+  med: Medicine,
+  batch: MedicineBatch,
+  quantityAdded: number,
+  movementType: string
+): number {
+  const batchQtyBefore = batch.quantity_remaining;
+  const batchCostBefore = batch.cost_remaining ?? 0;
+
+  if (batchQtyBefore > 0) {
+    let added = roundCurrency((batchCostBefore * quantityAdded) / batchQtyBefore);
+    if (
+      movementType === 'customer_return' &&
+      batch.total_acquisition_cost !== null &&
+      batch.total_acquisition_cost !== undefined &&
+      batchQtyBefore + quantityAdded === batch.quantity_received &&
+      Math.abs(roundCurrency(batchCostBefore + added) - batch.total_acquisition_cost) <= 0.02
+    ) {
+      added = Math.max(0, roundCurrency(batch.total_acquisition_cost - batchCostBefore));
+    }
+    return added;
+  }
+
+  if (
+    batch.total_acquisition_cost !== null &&
+    batch.total_acquisition_cost !== undefined &&
+    batch.quantity_received > 0 &&
+    Math.abs(roundCurrency(batch.total_acquisition_cost / batch.quantity_received) - batch.unit_cost) <= 0.02
+  ) {
+    return roundCurrency((batch.total_acquisition_cost * quantityAdded) / batch.quantity_received);
+  }
+
+  if (batch.unit_cost > 0) {
+    return roundCurrency(batch.unit_cost * quantityAdded);
+  }
+
+  if (
+    med.break_bulk &&
+    med.pack_cost !== null &&
+    med.pack_cost !== undefined &&
+    (med.units_per_pack ?? 0) > 0
+  ) {
+    return roundCurrency((med.pack_cost * quantityAdded) / Number(med.units_per_pack));
+  }
+
+  return roundCurrency(batch.unit_cost * quantityAdded);
+}
+
+export interface UpdateBreakBulkMedicineInput {
+  medicineId: string;
+  name: string;
+  generic_name: string;
+  brand: string;
+  category: Medicine['category'];
+  strength: string;
+  supplier_id: string | null;
+  supplier_name: string;
+  requires_prescription: boolean;
+  breakBulk: boolean;
+  unitsPerPack?: number | null;
+  tabletsPerStrip?: number | null;
+  packPrice?: number | null;
+  stripPrice?: number | null;
+  tabletPrice?: number | null;
+  packCost?: number | null;
+  ordinarySellingPrice?: number | null;
+  ordinaryCostPrice?: number | null;
+  targetStockQuantity?: number | null;
+  stockAdjustmentReason?: string;
+  idempotencyKey?: string | null;
+}
+
+export interface UpdateBreakBulkMedicineOptions {
+  /**
+   * Test-only hook for local mode to simulate a mid-transaction failure at
+   * any stage and verify complete rollback with zero partial mutations.
+   */
+  simulateFailureAtStage?: 'config' | 'metadata' | 'stock';
+}
+
+function applyLocalBreakBulkConfigToDb(
+  db: LocalDatabase,
+  input: ConfigureBreakBulkInput
+): Medicine {
+  const med = db.medicines.find((m) => m.id === input.medicineId);
+  if (!med) throw new Error('Medicine not found in this pharmacy.');
+
+  db.medicine_batches = db.medicine_batches ?? [];
+  const medBatches = db.medicine_batches.filter((b) => b.medicine_id === med.id);
+  const openBatches = medBatches.filter((b) => b.quantity_remaining > 0);
+  const openBatchStock = openBatches.reduce((sum, b) => sum + b.quantity_remaining, 0);
+  const hasOpenBatchCost = openBatches.some((b) => (b.unit_cost ?? 0) > 0);
+  const distinctOpenCosts = Array.from(
+    new Set(openBatches.map((b) => roundCurrency(b.unit_cost ?? 0)))
+  ).sort((a, b) => a - b);
+
+  // M3: Refuse disabling Break-Bulk while open tablet stock remains
+  if (!input.breakBulk) {
+    if (med.break_bulk && (med.stock_quantity > 0 || openBatchStock > 0)) {
+      const remaining = Math.max(med.stock_quantity, openBatchStock);
+      throw new Error(
+        `Cannot disable Break-Bulk while ${remaining} tablet(s) remain in open stock. Sell or reconcile the remaining tablet stock to 0 first so pack/item pricing and batch costs are not silently reinterpreted.`
+      );
+    }
+    med.break_bulk = false;
+    med.units_per_pack = null;
+    med.tablets_per_strip = null;
+    med.pack_price = null;
+    med.strip_price = null;
+    med.tablet_price = null;
+    med.pack_cost = null;
+    med.updated_at = new Date().toISOString();
+    return med;
+  }
+
+  const unitsPerPack = Number(input.unitsPerPack);
+  const tabletsPerStrip = Number(input.tabletsPerStrip);
+  const packPrice = roundCurrency(Number(input.packPrice));
+  const stripPrice = roundCurrency(Number(input.stripPrice));
+  const tabletPrice = roundCurrency(Number(input.tabletPrice));
+  const wasBreakBulk = Boolean(med.break_bulk);
+  const hasExplicitPackCost = input.packCost !== undefined && input.packCost !== null;
+  const packCost = hasExplicitPackCost ? roundCurrency(Number(input.packCost)) : null;
+
+  let tabletCost: number;
+  let convertOpenBatchCosts = false;
+
+  // Issue 2: Strict batch acquisition cost preservation policy
+  if (wasBreakBulk) {
+    if (packCost !== null) {
+      tabletCost = roundCurrency(packCost / unitsPerPack);
+    } else if (
+      med.units_per_pack &&
+      med.units_per_pack !== unitsPerPack &&
+      ((med.cost_price ?? 0) > 0 || hasOpenBatchCost)
+    ) {
+      throw new Error(
+        'Please re-confirm Pack Cost Price (GH¢) when changing Tablets in 1 Pack so default per-tablet cost remains accurate.'
+      );
+    } else {
+      tabletCost = roundCurrency(med.cost_price ?? 0);
+    }
+    // NEVER overwrite existing Break-Bulk batch acquisition costs!
+    convertOpenBatchCosts = false;
+  } else {
+    // Initial Ordinary -> Break-Bulk conversion
+    if (med.stock_quantity !== openBatchStock) {
+      throw new Error(
+        `Cannot safely convert to Break-Bulk because medicine stock (${med.stock_quantity}) does not match batch total (${openBatchStock}). Reconcile stock first.`
+      );
+    }
+    if (openBatchStock > 0) {
+      if (packCost === null || packCost <= 0) {
+        throw new Error(
+          `Cannot convert to Break-Bulk while ${openBatchStock} open unit(s) remain without a valid Pack Cost Price (GH¢). Confirm the original Pack Cost Price matching open stock, or reconcile open stock to 0 first.`
+        );
+      }
+      if (distinctOpenCosts.length > 1) {
+        throw new Error(
+          `Cannot safely convert to Break-Bulk because open batches have different acquisition costs (GH¢ ${distinctOpenCosts[0].toFixed(2)} to GH¢ ${distinctOpenCosts[distinctOpenCosts.length - 1].toFixed(2)}). Sell or reconcile open stock to 0 first so individual batch costs are not guessed.`
+        );
+      }
+      const singleOpenCost = distinctOpenCosts[0] ?? 0;
+      if (singleOpenCost <= 0) {
+        throw new Error(
+          'Cannot safely convert to Break-Bulk because existing open stock has no recorded acquisition cost (GH¢ 0.00). Reconcile open stock to 0 or record the original cost basis first instead of guessing.'
+        );
+      }
+      if (singleOpenCost !== packCost) {
+        throw new Error(
+          `Cannot safely convert to Break-Bulk because existing open batch cost (GH¢ ${singleOpenCost.toFixed(2)}) does not match the entered Pack Cost Price (GH¢ ${packCost.toFixed(2)}). Enter the exact original Pack Cost Price or reconcile open stock to 0 first.`
+        );
+      }
+      if (openBatchStock * unitsPerPack > 2147483647) {
+        throw new Error(
+          `Converted tablet quantity (${openBatchStock} packs x ${unitsPerPack} tablets/pack) exceeds maximum supported integer stock.`
+        );
+      }
+      tabletCost = roundCurrency(singleOpenCost / unitsPerPack);
+      convertOpenBatchCosts = true;
+    } else {
+      if (packCost !== null) {
+        tabletCost = roundCurrency(packCost / unitsPerPack);
+      } else if ((med.cost_price ?? 0) > 0) {
+        throw new Error(
+          'Please enter Pack Cost Price (GH¢) when converting an existing medicine with a cost price to Break-Bulk so default per-tablet cost remains accurate.'
+        );
+      } else {
+        tabletCost = 0;
+      }
+      convertOpenBatchCosts = false;
+    }
+  }
+
+  med.break_bulk = true;
+  med.units_per_pack = unitsPerPack;
+  med.tablets_per_strip = tabletsPerStrip;
+  med.pack_price = packPrice;
+  med.strip_price = stripPrice;
+  med.tablet_price = tabletPrice;
+  if (packCost !== null) {
+    med.pack_cost = packCost;
+  }
+  med.selling_price = tabletPrice;
+  if (packCost !== null || !wasBreakBulk) {
+    med.cost_price = tabletCost;
+  }
+  med.updated_at = new Date().toISOString();
+
+  // Explicit atomic per-batch unit-of-measure conversion (packs -> base tablets):
+  //   * Converts every open batch's quantity_remaining using unitsPerPack.
+  //   * Preserves exact combined acquisition cost on every converted batch.
+  //   * Keeps quantity_received unchanged and logs manual_adjustment with
+  //     reference_type = 'unit_conversion' (NEVER 'stock_received').
+  //   * Leaves depleted batches (quantity_remaining = 0) completely untouched.
+  const singleOpenCostForConv = distinctOpenCosts[0] ?? 0;
+  if (convertOpenBatchCosts) {
+    db.stock_movements = db.stock_movements ?? [];
+    const orderedOpenBatches = openBatches
+      .slice()
+      .sort(
+        (a, b) =>
+          a.expiry_date.localeCompare(b.expiry_date) ||
+          a.created_at.localeCompare(b.created_at) ||
+          a.id.localeCompare(b.id)
+      );
+
+    for (const batch of orderedOpenBatches) {
+      const oldPacks = batch.quantity_remaining;
+      const newTablets = oldPacks * unitsPerPack;
+      const batchDelta = newTablets - oldPacks;
+      const exactBatchAcq = roundCurrency(
+        batch.cost_remaining !== null && batch.cost_remaining !== undefined
+          ? batch.cost_remaining
+          : oldPacks * singleOpenCostForConv
+      );
+
+      if (batchDelta > 0) {
+        const aggBefore = med.stock_quantity;
+        batch.quantity_remaining = newTablets;
+        med.stock_quantity = medBatches.reduce((s, b) => s + b.quantity_remaining, 0);
+        db.stock_movements.unshift({
+          id: randomId('sm'),
+          user_id: 'local-pharmacist-1',
+          medicine_id: med.id,
+          batch_id: batch.id,
+          medicine_name: med.name,
+          batch_number: batch.batch_number,
+          expiry_date: batch.expiry_date,
+          movement_type: 'manual_adjustment',
+          quantity_before: aggBefore,
+          quantity_changed: batchDelta,
+          quantity_after: med.stock_quantity,
+          reference_id: med.id,
+          reference_type: 'unit_conversion',
+          reason: `Break-Bulk unit conversion: ${oldPacks} pack${oldPacks === 1 ? '' : 's'} -> ${newTablets} tablets (${unitsPerPack} tablets/pack)`,
+          notes: `Converted batch ${batch.batch_number} from packs to base tablets (exact acquisition cost preserved: GH¢ ${exactBatchAcq.toFixed(2)}; not a new purchase)`,
+          idempotency_key: null,
+          created_at: med.updated_at,
+        });
+      }
+
+      batch.selling_price = tabletPrice;
+      batch.unit_cost = tabletCost;
+      batch.total_acquisition_cost = exactBatchAcq;
+      batch.cost_remaining = exactBatchAcq;
+      batch.updated_at = med.updated_at;
+    }
+  } else {
+    for (const batch of openBatches) {
+      batch.selling_price = tabletPrice;
+      batch.updated_at = med.updated_at;
+    }
+  }
+
+  return med;
+}
+
+/**
+ * Issue 1: Single atomic transaction for editing, converting, or disabling an
+ * existing Break-Bulk medicine (metadata + Break-Bulk config + optional stock
+ * adjustment). Any failure at any stage rolls back ALL changes cleanly.
+ */
+export async function updateMedicineWithBreakBulk(
+  input: UpdateBreakBulkMedicineInput,
+  options: UpdateBreakBulkMedicineOptions = {}
+): Promise<Medicine> {
+  if (!input.medicineId) {
+    throw new Error('Medicine ID is required.');
+  }
+  const cleanName = input.name.trim();
+  const cleanGeneric = input.generic_name.trim();
+  if (!cleanName) throw new Error('Medicine Name is required.');
+  if (!cleanGeneric) throw new Error('Generic Name is required.');
+
+  if (input.breakBulk) {
+    const unitsPerPack = Number(input.unitsPerPack ?? 0);
+    const tabletsPerStrip = Number(input.tabletsPerStrip ?? 0);
+    if (!Number.isInteger(unitsPerPack) || unitsPerPack <= 0) {
+      throw new Error('Tablets in 1 Pack must be a positive whole number.');
+    }
+    if (!Number.isInteger(tabletsPerStrip) || tabletsPerStrip <= 0) {
+      throw new Error('Tablets per Strip must be a positive whole number.');
+    }
+    if (tabletsPerStrip > unitsPerPack || unitsPerPack % tabletsPerStrip !== 0) {
+      throw new Error(
+        `Tablets in 1 Pack (${unitsPerPack}) must divide evenly by Tablets per Strip (${tabletsPerStrip}).`
+      );
+    }
+    const check = validateBreakBulkInputs({
+      packPrice: Number(input.packPrice ?? 0),
+      tabletsInPack: unitsPerPack,
+      stripsInPack: unitsPerPack / tabletsPerStrip,
+      stripPrice: Number(input.stripPrice ?? 0),
+      tabletPrice: Number(input.tabletPrice ?? 0),
+      packCost:
+        input.packCost !== undefined && input.packCost !== null
+          ? Number(input.packCost)
+          : null,
+    });
+    if (!check.valid) throw new Error(check.error);
+  } else {
+    const ordSelling = Number(input.ordinarySellingPrice ?? -1);
+    const ordCost = Number(input.ordinaryCostPrice ?? -1);
+    if (!Number.isFinite(ordSelling) || ordSelling < 0) {
+      throw new Error('Please enter a valid Selling Price.');
+    }
+    if (!Number.isFinite(ordCost) || ordCost < 0) {
+      throw new Error('Please enter a valid Cost Price.');
+    }
+  }
+
+  if (
+    input.targetStockQuantity !== undefined &&
+    input.targetStockQuantity !== null &&
+    (!Number.isInteger(input.targetStockQuantity) || input.targetStockQuantity < 0)
+  ) {
+    throw new Error('Target stock quantity must be a whole number of 0 or more.');
+  }
+
+  const cleanReason =
+    (input.stockAdjustmentReason ?? '').trim() || 'Updated from Edit Medicine';
+  const cleanIdemKey = (input.idempotencyKey ?? '').trim() || null;
+
+  if (isSupabaseConfigured && supabase) {
+    const { data, error } = await supabase.rpc('update_medicine_with_break_bulk', {
+      p_medicine_id: input.medicineId,
+      p_name: cleanName,
+      p_generic_name: cleanGeneric,
+      p_brand: input.brand.trim(),
+      p_category: input.category,
+      p_strength: input.strength.trim(),
+      p_supplier_id: input.supplier_id,
+      p_supplier_name: input.supplier_name.trim(),
+      p_requires_prescription: Boolean(input.requires_prescription),
+      p_break_bulk: input.breakBulk,
+      p_units_per_pack: input.breakBulk ? (input.unitsPerPack ?? null) : null,
+      p_tablets_per_strip: input.breakBulk ? (input.tabletsPerStrip ?? null) : null,
+      p_pack_price: input.breakBulk ? (input.packPrice ?? null) : null,
+      p_strip_price: input.breakBulk ? (input.stripPrice ?? null) : null,
+      p_tablet_price: input.breakBulk ? (input.tabletPrice ?? null) : null,
+      p_pack_cost:
+        input.breakBulk && input.packCost !== undefined ? input.packCost : null,
+      p_ordinary_selling_price: input.breakBulk
+        ? null
+        : roundCurrency(Number(input.ordinarySellingPrice ?? 0)),
+      p_ordinary_cost_price: input.breakBulk
+        ? null
+        : roundCurrency(Number(input.ordinaryCostPrice ?? 0)),
+      p_target_stock_quantity:
+        input.targetStockQuantity !== undefined ? input.targetStockQuantity : null,
+      p_stock_adjustment_reason: cleanReason,
+      p_idempotency_key: cleanIdemKey,
+    });
+    if (error) {
+      if (isRpcUnavailableOrSchemaCacheError(error, 'update_medicine_with_break_bulk')) {
+        throw new Error(
+          'Updating or converting Break-Bulk (Strip/Pack) medicines requires the V2.03.03 Supabase database update to be applied first. No changes were saved.'
+        );
+      }
+      throw new Error(error.message);
+    }
+    if (!data || typeof data !== 'object') {
+      throw new Error('Break-Bulk medicine update did not return the saved medicine record.');
+    }
+    return mapMedicineRow(data);
+  }
+
+  // Local mode: deep-clone DB before mutating so ANY failure at ANY stage rolls back 100%
+  const originalDb = readLocalDb();
+  const working: LocalDatabase = JSON.parse(JSON.stringify(originalDb));
+  const med = working.medicines.find((m) => m.id === input.medicineId);
+  if (!med) throw new Error('Medicine not found in this pharmacy.');
+  const wasBreakBulkBefore = Boolean(med.break_bulk);
+
+  // Stage 1: Break-Bulk config / conversion / disabling
+  if (options.simulateFailureAtStage === 'config') {
+    throw new Error('Simulated failure during Break-Bulk configuration stage.');
+  }
+  applyLocalBreakBulkConfigToDb(working, {
+    medicineId: input.medicineId,
+    breakBulk: input.breakBulk,
+    unitsPerPack: input.unitsPerPack,
+    tabletsPerStrip: input.tabletsPerStrip,
+    packPrice: input.packPrice,
+    stripPrice: input.stripPrice,
+    tabletPrice: input.tabletPrice,
+    packCost: input.packCost,
+  });
+
+  // Stage 2: Metadata (and ordinary prices if disabling)
+  if (options.simulateFailureAtStage === 'metadata') {
+    throw new Error('Simulated failure during metadata update stage.');
+  }
+  if (input.supplier_id) {
+    const matchedSupplier = (working.suppliers ?? []).find(
+      (s) => s.id === input.supplier_id
+    );
+    if (!matchedSupplier) {
+      throw new Error('Selected supplier not found in this pharmacy.');
+    }
+    med.supplier_id = matchedSupplier.id;
+    med.supplier_name = matchedSupplier.name || input.supplier_name.trim();
+  } else {
+    med.supplier_id = null;
+    med.supplier_name = input.supplier_name.trim();
+  }
+  med.name = cleanName;
+  med.generic_name = cleanGeneric;
+  med.brand = input.brand.trim();
+  med.category = input.category;
+  med.strength = input.strength.trim();
+  med.requires_prescription = Boolean(input.requires_prescription);
+  if (!input.breakBulk) {
+    med.selling_price = roundCurrency(Number(input.ordinarySellingPrice ?? 0));
+    med.cost_price = roundCurrency(Number(input.ordinaryCostPrice ?? 0));
+  }
+  med.updated_at = new Date().toISOString();
+
+  // Stage 3: Compare targetStockQuantity against post-conversion stock
+  // (NOT old pre-conversion stockBefore!) so equal numeric values across a
+  // unit-of-measure change (e.g., 30 packs -> 900 tablets -> 30 tablets) are
+  // reconciled accurately with proportional cost_remaining adjustment!
+  const stockAfterConversion = med.stock_quantity;
+  if (options.simulateFailureAtStage === 'stock') {
+    throw new Error('Simulated failure during stock adjustment stage.');
+  }
+
+  if (
+    !wasBreakBulkBefore &&
+    input.breakBulk &&
+    stockAfterConversion === 0 &&
+    (input.targetStockQuantity ?? 0) > 0
+  ) {
+    throw new Error(
+      'Cannot add new Break-Bulk stock directly into historical 0-stock ordinary batches during conversion. Convert at 0 packs first, then use Quick Restock to receive the new Break-Bulk batch.'
+    );
+  }
+
+  // HIGH-4: Symmetric guard — refuse adding ordinary stock into historical
+  // 0-stock Break-Bulk (tablet) batches while disabling Break-Bulk.
+  if (
+    wasBreakBulkBefore &&
+    !input.breakBulk &&
+    (input.targetStockQuantity ?? 0) > 0
+  ) {
+    throw new Error(
+      'Cannot add ordinary stock directly into historical 0-stock Break-Bulk batches while disabling Break-Bulk. Disable Break-Bulk at 0 stock first, then use Quick Restock to receive ordinary stock into a fresh batch.'
+    );
+  }
+
+  if (
+    input.targetStockQuantity !== undefined &&
+    input.targetStockQuantity !== null &&
+    input.targetStockQuantity !== stockAfterConversion
+  ) {
+    const delta = input.targetStockQuantity - stockAfterConversion;
+    const adjNotes =
+      !wasBreakBulkBefore && input.breakBulk
+        ? `Post-conversion stock reconciliation: changed from ${stockAfterConversion} to ${input.targetStockQuantity} tablets`
+        : `Changed from ${stockAfterConversion} to ${input.targetStockQuantity}`;
+    working.medicine_batches = working.medicine_batches ?? [];
+    working.stock_movements = working.stock_movements ?? [];
+
+    if (cleanIdemKey) {
+      const existingMov = working.stock_movements.find(
+        (m) => m.idempotency_key === cleanIdemKey
+      );
+      if (
+        existingMov &&
+        (existingMov.medicine_id !== med.id || existingMov.quantity_changed !== delta)
+      ) {
+        throw new Error(
+          'Idempotency key was already used for a different medicine or stock operation.'
+        );
+      }
+    }
+
+    const medBatches = working.medicine_batches.filter((b) => b.medicine_id === med.id);
+    if (medBatches.length === 0) {
+      throw new Error(`No batch record found for ${med.name}. Please reconcile stock first.`);
+    }
+
+    if (delta > 0) {
+      const targetBatch =
+        medBatches
+          .slice()
+          .sort(
+            (a, b) =>
+              (b.quantity_remaining > 0 ? 1 : 0) - (a.quantity_remaining > 0 ? 1 : 0) ||
+              a.expiry_date.localeCompare(b.expiry_date) ||
+              a.id.localeCompare(b.id)
+          )[0];
+      if (
+        targetBatch.cost_remaining !== null &&
+        targetBatch.cost_remaining !== undefined
+      ) {
+        const added = computeLocalBatchOwnedAddedCost(
+          med,
+          targetBatch,
+          delta,
+          'manual_adjustment'
+        );
+        targetBatch.cost_remaining = roundCurrency(targetBatch.cost_remaining + added);
+      }
+      targetBatch.quantity_remaining += delta;
+      targetBatch.updated_at = med.updated_at;
+      syncLocalMedicineFromBatches(working, med);
+      working.stock_movements.unshift({
+        id: randomId('sm'),
+        user_id: 'local-pharmacist-1',
+        medicine_id: med.id,
+        batch_id: targetBatch.id,
+        medicine_name: med.name,
+        batch_number: targetBatch.batch_number,
+        expiry_date: targetBatch.expiry_date,
+        movement_type: 'manual_adjustment',
+        quantity_before: stockAfterConversion,
+        quantity_changed: delta,
+        quantity_after: med.stock_quantity,
+        reference_id: med.id,
+        reference_type: 'adjustment',
+        reason: cleanReason,
+        notes: adjNotes,
+        idempotency_key: cleanIdemKey,
+        created_at: med.updated_at,
+      });
+    } else {
+      let remaining = Math.abs(delta);
+      const totalAvail = medBatches.reduce((s, b) => s + b.quantity_remaining, 0);
+      if (totalAvail < remaining) {
+        throw new Error(
+          `Not enough stock for ${med.name} (available: ${totalAvail}, attempted change: ${delta})`
+        );
+      }
+      const fefoBatches = medBatches
+        .filter((b) => b.quantity_remaining > 0)
+        .sort(
+          (a, b) =>
+            a.expiry_date.localeCompare(b.expiry_date) ||
+            a.created_at.localeCompare(b.created_at) ||
+            a.id.localeCompare(b.id)
+        );
+      let partIdx = 0;
+      for (const batch of fefoBatches) {
+        if (remaining <= 0) break;
+        const batchQtyBefore = batch.quantity_remaining;
+        const take = Math.min(remaining, batchQtyBefore);
+        partIdx += 1;
+        const beforeSlice = med.stock_quantity;
+
+        if (batch.cost_remaining !== null && batch.cost_remaining !== undefined) {
+          const sliceCost =
+            take === batchQtyBefore
+              ? roundCurrency(batch.cost_remaining)
+              : Math.min(
+                  roundCurrency(batch.cost_remaining),
+                  roundCurrency((batch.cost_remaining * take) / batchQtyBefore)
+                );
+          batch.cost_remaining = Math.max(0, roundCurrency(batch.cost_remaining - sliceCost));
+        }
+
+        batch.quantity_remaining -= take;
+        batch.updated_at = med.updated_at;
+        syncLocalMedicineFromBatches(working, med);
+        working.stock_movements.unshift({
+          id: randomId('sm'),
+          user_id: 'local-pharmacist-1',
+          medicine_id: med.id,
+          batch_id: batch.id,
+          medicine_name: med.name,
+          batch_number: batch.batch_number,
+          expiry_date: batch.expiry_date,
+          movement_type: 'manual_adjustment',
+          quantity_before: beforeSlice,
+          quantity_changed: -take,
+          quantity_after: med.stock_quantity,
+          reference_id: med.id,
+          reference_type: 'adjustment',
+          reason: cleanReason,
+          notes: adjNotes,
+          idempotency_key: cleanIdemKey
+            ? partIdx === 1
+              ? cleanIdemKey
+              : `${cleanIdemKey}:part:${partIdx}`
+            : null,
+          created_at: med.updated_at,
+        });
+        remaining -= take;
+      }
+    }
+  }
+
+  // Commit atomically ONLY after all 3 stages succeed
+  writeLocalDb(working);
+  return med;
+}
+
+export interface ConfigureBreakBulkInput {
+  medicineId: string;
+  breakBulk: boolean;
+  unitsPerPack?: number | null;
+  tabletsPerStrip?: number | null;
+  packPrice?: number | null;
+  stripPrice?: number | null;
+  tabletPrice?: number | null;
+  packCost?: number | null;
+}
+
+export async function configureMedicineBreakBulk(
+  input: ConfigureBreakBulkInput
+): Promise<Medicine> {
+  if (!input.medicineId) {
+    throw new Error('Medicine ID is required.');
+  }
+
+  if (input.breakBulk) {
+    const unitsPerPack = Number(input.unitsPerPack ?? 0);
+    const tabletsPerStrip = Number(input.tabletsPerStrip ?? 0);
+    if (!Number.isInteger(unitsPerPack) || unitsPerPack <= 0) {
+      throw new Error('Tablets in 1 Pack must be a positive whole number.');
+    }
+    if (!Number.isInteger(tabletsPerStrip) || tabletsPerStrip <= 0) {
+      throw new Error('Tablets per Strip must be a positive whole number.');
+    }
+    if (tabletsPerStrip > unitsPerPack || unitsPerPack % tabletsPerStrip !== 0) {
+      throw new Error(
+        `Tablets in 1 Pack (${unitsPerPack}) must divide evenly by Tablets per Strip (${tabletsPerStrip}).`
+      );
+    }
+    const validationInput: BreakBulkValidationInput = {
+      packPrice: Number(input.packPrice ?? 0),
+      tabletsInPack: unitsPerPack,
+      stripsInPack: unitsPerPack / tabletsPerStrip,
+      stripPrice: Number(input.stripPrice ?? 0),
+      tabletPrice: Number(input.tabletPrice ?? 0),
+      packCost:
+        input.packCost !== undefined && input.packCost !== null
+          ? Number(input.packCost)
+          : null,
+    };
+    const check = validateBreakBulkInputs(validationInput);
+    if (!check.valid) {
+      throw new Error(check.error);
+    }
+  }
+
+  if (isSupabaseConfigured && supabase) {
+    const { data, error } = await supabase.rpc('configure_medicine_break_bulk', {
+      p_medicine_id: input.medicineId,
+      p_break_bulk: input.breakBulk,
+      p_units_per_pack: input.breakBulk ? (input.unitsPerPack ?? null) : null,
+      p_tablets_per_strip: input.breakBulk ? (input.tabletsPerStrip ?? null) : null,
+      p_pack_price: input.breakBulk ? (input.packPrice ?? null) : null,
+      p_strip_price: input.breakBulk ? (input.stripPrice ?? null) : null,
+      p_tablet_price: input.breakBulk ? (input.tabletPrice ?? null) : null,
+      p_pack_cost:
+        input.breakBulk && input.packCost !== undefined ? input.packCost : null,
+    });
+    if (error) {
+      if (isRpcUnavailableOrSchemaCacheError(error, 'configure_medicine_break_bulk')) {
+        throw new Error(
+          'Saving Break-Bulk (Strip/Pack) settings requires the V2.03.03 Supabase database update to be applied first. No Break-Bulk settings were changed in Supabase.'
+        );
+      }
+      throw new Error(error.message);
+    }
+    if (!data || typeof data !== 'object') {
+      throw new Error('Break-Bulk configuration did not return the updated medicine record.');
+    }
+    return mapMedicineRow(data);
+  }
+
+  const db = readLocalDb();
+  const updated = applyLocalBreakBulkConfigToDb(db, input);
   writeLocalDb(db);
   return updated;
 }
@@ -1153,7 +2139,18 @@ function isReceiptNumberConflictError(error: {
   return combined.includes('uq_sales_user_receipt_number');
 }
 
-export async function completeSale(payload: CheckoutPayload): Promise<Sale> {
+export interface CompleteSaleOptions {
+  /**
+   * Internal/test override for exercising the V2.03.03 Supabase Strip/Pack RPC
+   * payload before SUPABASE_BREAK_BULK_CHECKOUT_ENABLED is flipped for cutover.
+   */
+  allowSupabaseBreakBulk?: boolean;
+}
+
+export async function completeSale(
+  payload: CheckoutPayload,
+  options: CompleteSaleOptions = {}
+): Promise<Sale> {
   if (payload.cart.length === 0) {
     throw new Error('Your cart is empty.');
   }
@@ -1205,17 +2202,27 @@ export async function completeSale(payload: CheckoutPayload): Promise<Sale> {
     const hasStripOrPack = payload.cart.some(
       (item) => item.sell_unit === 'strip' || item.sell_unit === 'pack'
     );
-    if (hasStripOrPack) {
-      throw new Error(
-        'Selling by Strip or Pack needs a quick Supabase database update first so receipts and stock stay accurate. Single tablets work now — ask me when you are ready to update Supabase.'
-      );
+    const allowSupabaseBreakBulk =
+      options.allowSupabaseBreakBulk ?? SUPABASE_BREAK_BULK_CHECKOUT_ENABLED;
+
+    if (hasStripOrPack && !allowSupabaseBreakBulk) {
+      throw new Error(STRIP_PACK_MIGRATION_GUARD_MESSAGE);
     }
 
-    const rpcItems = payload.cart.map((item) => ({
-      medicine_id: item.medicine.id,
-      quantity: item.quantity,
-      dosage_instruction: item.dosage_instruction.trim(),
-    }));
+    const rpcItems = payload.cart.map((item) => {
+      const unitType: SaleUnitType = item.sell_unit ?? 'item';
+      if (unitType !== 'item' && !item.medicine.break_bulk) {
+        throw new Error(
+          `${item.medicine.name} is not configured for ${unitType} selling in Supabase yet. Open Medicines -> Edit and save its Break-Bulk setup first.`
+        );
+      }
+      return {
+        medicine_id: item.medicine.id,
+        quantity: item.quantity,
+        dosage_instruction: item.dosage_instruction.trim(),
+        ...(unitType !== 'item' ? { unit_type: unitType } : {}),
+      };
+    });
     const resolvedPatientName = payload.patientName.trim() || 'Walk-in Customer';
     const resolvedDoctorName = payload.doctorName.trim();
 
@@ -1288,23 +2295,7 @@ export async function completeSale(payload: CheckoutPayload): Promise<Sale> {
       voided_at: s.voided_at ?? null,
       idempotency_key: s.idempotency_key ?? null,
       created_at: s.created_at,
-      items: (itemsRes.data ?? []).map((row) => ({
-        id: row.id,
-        sale_id: row.sale_id,
-        medicine_id: row.medicine_id,
-        medicine_name: row.medicine_name,
-        generic_name: row.generic_name ?? '',
-        strength: row.strength ?? '',
-        batch_number: row.batch_number,
-        expiry_date: row.expiry_date,
-        batch_id: row.batch_id ?? null,
-        dosage_instruction: row.dosage_instruction ?? '',
-        quantity: Number(row.quantity),
-        unit_price: Number(row.unit_price),
-        unit_cost: Number(row.unit_cost),
-        line_total: Number(row.line_total),
-        requires_prescription: Boolean(row.requires_prescription),
-      })),
+      items: (itemsRes.data ?? []).map((row) => mapSaleItemRow(row)),
     };
   }
 
@@ -1335,24 +2326,132 @@ export async function completeSale(payload: CheckoutPayload): Promise<Sale> {
   }
 
   // Validate against authoritative local DB records BEFORE mutating stock or credit
+  db.medicine_batches = db.medicine_batches ?? [];
+  const todayStr = new Date().toISOString().slice(0, 10);
+  const ensureLocalBatches = (med: Medicine): MedicineBatch[] => {
+    let medBatches = db.medicine_batches!.filter((b) => b.medicine_id === med.id);
+    if (medBatches.length === 0) {
+      const opening: MedicineBatch = {
+        id: randomId('bat'),
+        user_id: 'local-pharmacist-1',
+        medicine_id: med.id,
+        batch_number: med.batch_number || 'OPENING-BATCH',
+        expiry_date: med.expiry_date,
+        quantity_received: med.stock_quantity,
+        quantity_remaining: med.stock_quantity,
+        unit_cost: med.cost_price,
+        selling_price: med.selling_price,
+        supplier_id: med.supplier_id,
+        supplier_name: med.supplier_name,
+        is_opening_balance: true,
+        idempotency_key: `opening_batch:${med.id}`,
+        created_at: med.created_at,
+        updated_at: med.created_at,
+      };
+      db.medicine_batches!.push(opening);
+      medBatches = [opening];
+    }
+    return medBatches;
+  };
+
+  interface ResolvedLocalLine {
+    cartItem: CartItem;
+    med: Medicine;
+    unitType: SaleUnitType;
+    tabletsPerUnit: number;
+    unitPrice: number;
+    requiredTablets: number;
+    lineExpectedTotal: number;
+  }
+
+  const resolvedLines: ResolvedLocalLine[] = [];
   const localRequestedByMed = new Map<string, number>();
   let authoritativeTotal = 0;
+
   for (const cartItem of payload.cart) {
     const med = db.medicines.find((m) => m.id === cartItem.medicine.id);
     if (!med) throw new Error(`Medicine not found: ${cartItem.medicine.name}`);
-    if (getExpiryStatus(med.expiry_date) === 'expired') {
-      throw new Error(`Expired! Cannot sell ${med.name}`);
+    if (med.is_archived) {
+      throw new Error(`${med.name} is archived and cannot be sold.`);
     }
-    const tabletsToDeduct = cartItem.quantity * (cartItem.tablets_per_unit ?? 1);
-    const totalUsed = (localRequestedByMed.get(med.id) ?? 0) + tabletsToDeduct;
-    localRequestedByMed.set(med.id, totalUsed);
-    if (med.stock_quantity < totalUsed) {
-      throw new Error(`Only ${med.stock_quantity} left in stock for ${med.name}.`);
+
+    const unitType: SaleUnitType = cartItem.sell_unit ?? 'item';
+    let tabletsPerUnit = 1;
+    let unitPrice = med.selling_price;
+
+    if (unitType !== 'item') {
+      if (!med.break_bulk) {
+        throw new Error(
+          `${med.name} is not configured for ${unitType} selling. Save its Break-Bulk setup in Medicines first.`
+        );
+      }
+      const upp = Number(med.units_per_pack ?? 0);
+      const tps = Number(med.tablets_per_strip ?? 0);
+      if (
+        !Number.isInteger(upp) ||
+        upp <= 0 ||
+        !Number.isInteger(tps) ||
+        tps <= 0 ||
+        tps > upp ||
+        upp % tps !== 0
+      ) {
+        throw new Error(`${med.name} has an invalid Break-Bulk conversion ratio.`);
+      }
+      if (unitType === 'tablet') {
+        tabletsPerUnit = 1;
+        unitPrice = Number(med.tablet_price ?? med.selling_price);
+      } else if (unitType === 'strip') {
+        tabletsPerUnit = tps;
+        unitPrice = Number(med.strip_price ?? 0);
+      } else {
+        tabletsPerUnit = upp;
+        unitPrice = Number(med.pack_price ?? 0);
+      }
+      if (!Number.isFinite(unitPrice) || unitPrice <= 0) {
+        throw new Error(`${med.name} has no valid ${unitType} selling price configured.`);
+      }
     }
-    const unitPrice = cartItem.unit_price ?? med.selling_price;
-    authoritativeTotal = roundCurrency(
-      authoritativeTotal + roundCurrency(unitPrice * cartItem.quantity)
+
+    const requiredTablets = cartItem.quantity * tabletsPerUnit;
+    const lineExpectedTotal = roundCurrency(unitPrice * cartItem.quantity);
+    resolvedLines.push({
+      cartItem,
+      med,
+      unitType,
+      tabletsPerUnit,
+      unitPrice,
+      requiredTablets,
+      lineExpectedTotal,
+    });
+
+    localRequestedByMed.set(
+      med.id,
+      (localRequestedByMed.get(med.id) ?? 0) + requiredTablets
     );
+    authoritativeTotal = roundCurrency(authoritativeTotal + lineExpectedTotal);
+  }
+
+  for (const [medId, requiredTotal] of localRequestedByMed.entries()) {
+    const med = db.medicines.find((m) => m.id === medId)!;
+    const batches = ensureLocalBatches(med);
+    const totalBatchStock = batches.reduce((s, b) => s + b.quantity_remaining, 0);
+    const sellableStock = batches
+      .filter((b) => b.expiry_date >= todayStr && b.quantity_remaining > 0)
+      .reduce((s, b) => s + b.quantity_remaining, 0);
+
+    if (sellableStock === 0) {
+      if (totalBatchStock > 0 || getExpiryStatus(med.expiry_date) === 'expired') {
+        throw new Error(`Expired! Cannot sell ${med.name}`);
+      }
+      throw new Error(`Not enough stock for ${med.name} (available: 0, requested: ${requiredTotal})`);
+    }
+    if (sellableStock < requiredTotal) {
+      throw new Error(
+        med.break_bulk
+          ? `Not enough non-expired tablets for ${med.name} (available: ${sellableStock} tablets, requested: ${requiredTotal} tablets)`
+          : `Not enough non-expired stock for ${med.name} (available: ${sellableStock}, requested: ${requiredTotal})`
+      );
+    }
   }
 
   const localPaymentCheck = validateCheckoutPayment({
@@ -1382,61 +2481,140 @@ export async function completeSale(payload: CheckoutPayload): Promise<Sale> {
   let itemsCount = 0;
   const saleItems: SaleItem[] = [];
 
-  for (const cartItem of payload.cart) {
-    const med = db.medicines.find((m) => m.id === cartItem.medicine.id)!;
-    const tabletsToDeduct = cartItem.quantity * (cartItem.tablets_per_unit ?? 1);
-    const unitPrice = cartItem.unit_price ?? med.selling_price;
-    const lineTotal = roundCurrency(unitPrice * cartItem.quantity);
-    const lineProfit = roundCurrency(
-      (unitPrice - med.cost_price * (cartItem.tablets_per_unit ?? 1)) * cartItem.quantity
-    );
-    totalAmount = roundCurrency(totalAmount + lineTotal);
-    totalProfit = roundCurrency(totalProfit + lineProfit);
+  for (const line of resolvedLines) {
+    const { cartItem, med, unitType, tabletsPerUnit, unitPrice, requiredTablets, lineExpectedTotal } =
+      line;
+    const sellableBatches = ensureLocalBatches(med)
+      .filter((b) => b.expiry_date >= todayStr && b.quantity_remaining > 0)
+      .sort(
+        (a, b) =>
+          a.expiry_date.localeCompare(b.expiry_date) ||
+          a.created_at.localeCompare(b.created_at) ||
+          a.id.localeCompare(b.id)
+      );
+
+    let remainingTablets = requiredTablets;
+    let cumTablets = 0;
+    let allocatedLineTotal = 0;
+
+    // M1: Count customer cart quantity ONCE per cart line (not per internal batch slice)
     itemsCount += cartItem.quantity;
 
-    const saleItemId = randomId('si');
-    const qtyBefore = med.stock_quantity;
-    med.stock_quantity -= tabletsToDeduct;
-    const qtyAfter = med.stock_quantity;
+    for (const batch of sellableBatches) {
+      if (remainingTablets <= 0) break;
+      const takeTablets = Math.min(remainingTablets, batch.quantity_remaining);
 
-    db.stock_movements = db.stock_movements ?? [];
-    db.stock_movements.unshift({
-      id: randomId('sm'),
-      user_id: 'local-pharmacist-1',
-      medicine_id: med.id,
-      medicine_name: med.name,
-      batch_number: med.batch_number,
-      expiry_date: med.expiry_date,
-      movement_type: 'sale',
-      quantity_before: qtyBefore,
-      quantity_changed: -tabletsToDeduct,
-      quantity_after: qtyAfter,
-      reference_id: saleId,
-      reference_type: 'sale',
-      reason: `Sale ${receiptNumber}`,
-      notes: cartItem.dosage_instruction.trim(),
-      idempotency_key: `sale_item:${saleItemId}`,
-      created_at: new Date().toISOString(),
-    });
+      const qtyBefore = med.stock_quantity;
+      const batchQtyBefore = batch.quantity_remaining;
 
-    saleItems.push({
-      id: saleItemId,
-      sale_id: saleId,
-      medicine_id: med.id,
-      medicine_name: cartItem.unit_label
-        ? `${med.name} (${cartItem.unit_label})`
-        : med.name,
-      generic_name: med.generic_name,
-      strength: med.strength,
-      batch_number: med.batch_number,
-      expiry_date: med.expiry_date,
-      dosage_instruction: cartItem.dosage_instruction.trim(),
-      quantity: cartItem.quantity,
-      unit_price: unitPrice,
-      unit_cost: roundCurrency(med.cost_price * (cartItem.tablets_per_unit ?? 1)),
-      line_total: lineTotal,
-      requires_prescription: med.requires_prescription,
-    });
+      // Exact perpetual acquisition cost allocation (zero rounding drift for
+      // non-even divisions like GH¢ 10.00 / 30 or GH¢ 20.00 / 60).
+      let sliceCostTotal: number;
+      if (batch.cost_remaining !== null && batch.cost_remaining !== undefined) {
+        if (takeTablets === batchQtyBefore) {
+          sliceCostTotal = roundCurrency(batch.cost_remaining);
+        } else {
+          sliceCostTotal = Math.min(
+            roundCurrency(batch.cost_remaining),
+            roundCurrency((batch.cost_remaining * takeTablets) / batchQtyBefore)
+          );
+        }
+        batch.cost_remaining = Math.max(
+          0,
+          roundCurrency(batch.cost_remaining - sliceCostTotal)
+        );
+      } else {
+        sliceCostTotal = roundCurrency(batch.unit_cost * takeTablets);
+      }
+
+      batch.quantity_remaining -= takeTablets;
+      batch.updated_at = new Date().toISOString();
+      const qtyAfter = syncLocalMedicineFromBatches(db, med);
+
+      // M1: Cumulative-target rounding guarantees sliceTotal >= 0 & exact sum = lineExpectedTotal
+      cumTablets += takeTablets;
+      const cumTarget = roundCurrency(
+        (lineExpectedTotal * cumTablets) / requiredTablets
+      );
+      const sliceTotal = roundCurrency(cumTarget - allocatedLineTotal);
+      allocatedLineTotal = cumTarget;
+
+      let sliceQty: number;
+      let sliceUnitType: SaleUnitType;
+      let sliceUnitPrice: number;
+      let sliceUnitCost: number;
+      if (takeTablets % tabletsPerUnit === 0) {
+        sliceQty = takeTablets / tabletsPerUnit;
+        sliceUnitType = unitType;
+        sliceUnitPrice = unitPrice;
+        sliceUnitCost = roundCurrency(sliceCostTotal / sliceQty);
+      } else {
+        sliceQty = takeTablets;
+        sliceUnitType = 'tablet';
+        sliceUnitPrice = roundCurrency(sliceTotal / takeTablets);
+        sliceUnitCost = roundCurrency(sliceCostTotal / takeTablets);
+      }
+
+      const sliceProfit = roundCurrency(sliceTotal - sliceCostTotal);
+      totalAmount = roundCurrency(totalAmount + sliceTotal);
+      totalProfit = roundCurrency(totalProfit + sliceProfit);
+
+      const saleItemId = randomId('si');
+      const movementReason =
+        unitType === 'strip' || unitType === 'pack'
+          ? `Sale ${receiptNumber} (${unitType}: ${takeTablets} tablets)`
+          : unitType === 'tablet'
+            ? `Sale ${receiptNumber} (${takeTablets} ${takeTablets === 1 ? 'tablet' : 'tablets'})`
+            : `Sale ${receiptNumber}`;
+
+      db.stock_movements = db.stock_movements ?? [];
+      db.stock_movements.unshift({
+        id: randomId('sm'),
+        user_id: 'local-pharmacist-1',
+        medicine_id: med.id,
+        batch_id: batch.id,
+        medicine_name: med.name,
+        batch_number: batch.batch_number,
+        expiry_date: batch.expiry_date,
+        movement_type: 'sale',
+        quantity_before: qtyBefore,
+        quantity_changed: -takeTablets,
+        quantity_after: qtyAfter,
+        reference_id: saleId,
+        reference_type: 'sale',
+        reason: movementReason,
+        notes: cartItem.dosage_instruction.trim(),
+        idempotency_key: `sale_item:${saleItemId}`,
+        created_at: new Date().toISOString(),
+      });
+
+      saleItems.push({
+        id: saleItemId,
+        sale_id: saleId,
+        medicine_id: med.id,
+        batch_id: batch.id,
+        medicine_name: med.name,
+        generic_name: med.generic_name,
+        strength: med.strength,
+        batch_number: batch.batch_number,
+        expiry_date: batch.expiry_date,
+        dosage_instruction: cartItem.dosage_instruction.trim(),
+        quantity: sliceQty,
+        unit_price: sliceUnitPrice,
+        unit_cost: sliceUnitCost,
+        cost_total: sliceCostTotal,
+        line_total: sliceTotal,
+        requires_prescription: med.requires_prescription,
+        unit_type: sliceUnitType,
+        units_deducted: takeTablets,
+      });
+
+      remainingTablets -= takeTablets;
+    }
+
+    if (remainingTablets > 0) {
+      throw new Error(`Could not allocate full quantity for ${med.name} across non-expired batches.`);
+    }
   }
 
   let patientName = payload.patientName.trim() || 'Walk-in Customer';
@@ -1516,31 +2694,102 @@ export async function voidSale(saleId: string, reason: string): Promise<string> 
     throw new Error('This sale is already canceled.');
   }
 
+  db.medicine_batches = db.medicine_batches ?? [];
+
+  // HIGH-1: Pre-validate ALL sale items BEFORE mutating any stock or credit
+  // so a pre-conversion ordinary ('item') sale is NEVER partially restored or
+  // miscounted as single tablets after converting that medicine to Break-Bulk.
+  for (const item of sale.items) {
+    if (!item.medicine_id) continue;
+    const med = db.medicines.find((m) => m.id === item.medicine_id);
+    if (med && med.break_bulk && (item.unit_type ?? 'item') === 'item') {
+      throw new Error(
+        `Cannot automatically void historical ordinary sale ${sale.receipt_number} for ${med.name} because this medicine has since been converted to Break-Bulk (tablets). Reconcile the returned stock manually so packs are not miscounted as single tablets.`
+      );
+    }
+  }
+
   for (const item of sale.items) {
     if (!item.medicine_id) continue;
     const med = db.medicines.find((m) => m.id === item.medicine_id);
     if (med) {
+      // Historical-safe restoration:
+      // * 'strip' / 'pack' -> exact units_deducted
+      // * 'item' / 'tablet' (incl. legacy rows where units_deducted defaulted to 1) -> exact quantity
+      const restoreUnits =
+        item.unit_type === 'strip' || item.unit_type === 'pack'
+          ? Number(item.units_deducted ?? item.quantity)
+          : Number(item.quantity);
+
       const qtyBefore = med.stock_quantity;
-      med.stock_quantity += item.quantity;
+      const medBatches = db.medicine_batches.filter((b) => b.medicine_id === med.id);
+      let targetBatch: MedicineBatch | undefined;
+      let hasExactBatch = false;
+
+      if (item.batch_id) {
+        targetBatch = medBatches.find((b) => b.id === item.batch_id);
+        if (targetBatch) hasExactBatch = true;
+      }
+      if (!targetBatch && medBatches.length > 0) {
+        targetBatch =
+          medBatches.find(
+            (b) =>
+              b.batch_number.trim().toLowerCase() ===
+                (item.batch_number ?? '').trim().toLowerCase() &&
+              b.expiry_date === item.expiry_date
+          ) ??
+          medBatches.find((b) => b.is_opening_balance) ??
+          medBatches[0];
+      }
+
+      if (targetBatch) {
+        targetBatch.quantity_remaining += restoreUnits;
+        if (
+          targetBatch.cost_remaining !== null &&
+          targetBatch.cost_remaining !== undefined
+        ) {
+          const restoreCost =
+            item.cost_total !== null && item.cost_total !== undefined
+              ? roundCurrency(item.cost_total)
+              : roundCurrency(targetBatch.unit_cost * restoreUnits);
+          targetBatch.cost_remaining = roundCurrency(
+            targetBatch.cost_remaining + restoreCost
+          );
+        }
+        targetBatch.updated_at = new Date().toISOString();
+        syncLocalMedicineFromBatches(db, med);
+      } else {
+        med.stock_quantity += restoreUnits;
+      }
       const qtyAfter = med.stock_quantity;
+
       db.stock_movements = db.stock_movements ?? [];
       const idemKey = `sale_void_item:${item.id}`;
       if (!db.stock_movements.some((m) => m.idempotency_key === idemKey)) {
+        const movementNotes = hasExactBatch
+          ? item.unit_type === 'strip' || item.unit_type === 'pack'
+            ? `Reversal of ${sale.receipt_number} (${item.quantity} ${item.unit_type} = ${restoreUnits} tablets)`
+            : `Reversal of ${sale.receipt_number}`
+          : targetBatch
+            ? `Reversal of ${sale.receipt_number} (restored to batch ${targetBatch.batch_number}; original sale had no batch_id)`
+            : `Reversal of ${sale.receipt_number}`;
+
         db.stock_movements.unshift({
           id: randomId('sm'),
           user_id: 'local-pharmacist-1',
           medicine_id: med.id,
+          batch_id: hasExactBatch && targetBatch ? targetBatch.id : null,
           medicine_name: item.medicine_name || med.name,
-          batch_number: item.batch_number || med.batch_number,
-          expiry_date: item.expiry_date || med.expiry_date,
+          batch_number: item.batch_number || targetBatch?.batch_number || med.batch_number,
+          expiry_date: item.expiry_date || targetBatch?.expiry_date || med.expiry_date,
           movement_type: 'sale_void',
           quantity_before: qtyBefore,
-          quantity_changed: item.quantity,
+          quantity_changed: restoreUnits,
           quantity_after: qtyAfter,
           reference_id: sale.id,
           reference_type: 'sale',
           reason: cleanReason,
-          notes: `Reversal of ${sale.receipt_number}`,
+          notes: movementNotes,
           idempotency_key: idemKey,
           created_at: new Date().toISOString(),
         });
@@ -1697,21 +2946,12 @@ export async function adjustMedicineStock(
   const med = db.medicines.find((m) => m.id === payload.medicineId);
   if (!med) throw new Error('Medicine not found.');
 
+  db.medicine_batches = db.medicine_batches ?? [];
+  const nowIso = new Date().toISOString();
+  const todayStr = nowIso.slice(0, 10);
+  const targetBatchNo = payload.newBatchNumber?.trim() || null;
+  const targetExpiry = payload.newExpiryDate || null;
   const qtyBefore = med.stock_quantity;
-  const qtyAfter = qtyBefore + payload.quantityChange;
-  if (qtyAfter < 0) {
-    throw new Error(
-      `Not enough stock for ${med.name} (available: ${qtyBefore}, attempted change: ${payload.quantityChange}).`
-    );
-  }
-
-  med.stock_quantity = qtyAfter;
-  if (payload.movementType === 'stock_received') {
-    if (payload.newBatchNumber?.trim()) med.batch_number = payload.newBatchNumber.trim();
-    if (payload.newExpiryDate) med.expiry_date = payload.newExpiryDate;
-  }
-  med.updated_at = new Date().toISOString();
-
   const refTypeMap: Record<AdjustMedicineStockPayload['movementType'], string> = {
     stock_received: 'restock',
     manual_adjustment: 'adjustment',
@@ -1719,29 +2959,257 @@ export async function adjustMedicineStock(
     expired: 'expiry',
     customer_return: 'return',
   };
-  const movement: StockMovement = {
-    id: randomId('sm'),
-    user_id: 'local-pharmacist-1',
-    medicine_id: med.id,
-    medicine_name: med.name,
-    batch_number: med.batch_number,
-    expiry_date: med.expiry_date,
-    movement_type: payload.movementType,
-    quantity_before: qtyBefore,
-    quantity_changed: payload.quantityChange,
-    quantity_after: qtyAfter,
-    reference_id: med.id,
-    reference_type: refTypeMap[payload.movementType],
-    reason: cleanReason,
-    notes: payload.notes?.trim() ?? '',
-    idempotency_key: idempotencyKey,
-    created_at: new Date().toISOString(),
-  };
-  db.stock_movements.unshift(movement);
+  const refType = refTypeMap[payload.movementType];
+  let firstMovementId: string | null = null;
+  let qtyAfter = qtyBefore;
+
+  if (payload.movementType === 'stock_received') {
+    const cleanBatch = targetBatchNo || med.batch_number || 'OPENING-BATCH';
+    const cleanExpiry = targetExpiry || med.expiry_date;
+
+    const addedCost =
+      med.break_bulk &&
+      med.pack_cost !== null &&
+      med.pack_cost !== undefined &&
+      (med.units_per_pack ?? 0) > 0
+        ? roundCurrency((med.pack_cost * payload.quantityChange) / Number(med.units_per_pack))
+        : roundCurrency(med.cost_price * payload.quantityChange);
+
+    let receivedBatch = db.medicine_batches.find(
+      (b) =>
+        b.medicine_id === med.id &&
+        b.batch_number.trim().toLowerCase() === cleanBatch.toLowerCase() &&
+        b.expiry_date === cleanExpiry
+    );
+    if (receivedBatch) {
+      const prevRecv = receivedBatch.quantity_received;
+      const prevRem = receivedBatch.quantity_remaining;
+      receivedBatch.quantity_received += payload.quantityChange;
+      receivedBatch.quantity_remaining += payload.quantityChange;
+      if (
+        (med.break_bulk && med.pack_cost !== null && med.pack_cost !== undefined) ||
+        (receivedBatch.cost_remaining !== null && receivedBatch.cost_remaining !== undefined)
+      ) {
+        receivedBatch.total_acquisition_cost = roundCurrency(
+          (receivedBatch.total_acquisition_cost ?? roundCurrency(prevRecv * receivedBatch.unit_cost)) +
+            addedCost
+        );
+        receivedBatch.cost_remaining = roundCurrency(
+          (receivedBatch.cost_remaining ?? roundCurrency(prevRem * receivedBatch.unit_cost)) +
+            addedCost
+        );
+      }
+      receivedBatch.updated_at = nowIso;
+    } else {
+      receivedBatch = {
+        id: randomId('bat'),
+        user_id: 'local-pharmacist-1',
+        medicine_id: med.id,
+        batch_number: cleanBatch,
+        expiry_date: cleanExpiry,
+        quantity_received: payload.quantityChange,
+        quantity_remaining: payload.quantityChange,
+        unit_cost: med.cost_price,
+        total_acquisition_cost:
+          med.break_bulk && med.pack_cost !== null && med.pack_cost !== undefined
+            ? addedCost
+            : null,
+        cost_remaining:
+          med.break_bulk && med.pack_cost !== null && med.pack_cost !== undefined
+            ? addedCost
+            : null,
+        selling_price: med.selling_price,
+        supplier_id: med.supplier_id,
+        supplier_name: med.supplier_name,
+        is_opening_balance: false,
+        idempotency_key: `adj_batch:${idempotencyKey}`,
+        created_at: nowIso,
+        updated_at: nowIso,
+      };
+      db.medicine_batches.push(receivedBatch);
+    }
+
+    qtyAfter = syncLocalMedicineFromBatches(db, med);
+    firstMovementId = randomId('sm');
+    db.stock_movements.unshift({
+      id: firstMovementId,
+      user_id: 'local-pharmacist-1',
+      medicine_id: med.id,
+      batch_id: receivedBatch.id,
+      medicine_name: med.name,
+      batch_number: receivedBatch.batch_number,
+      expiry_date: receivedBatch.expiry_date,
+      movement_type: payload.movementType,
+      quantity_before: qtyBefore,
+      quantity_changed: payload.quantityChange,
+      quantity_after: qtyAfter,
+      reference_id: med.id,
+      reference_type: refType,
+      reason: cleanReason,
+      notes: payload.notes?.trim() ?? '',
+      idempotency_key: idempotencyKey,
+      created_at: nowIso,
+    });
+  } else if (payload.quantityChange > 0) {
+    const medBatches = db.medicine_batches.filter((b) => b.medicine_id === med.id);
+    if (medBatches.length === 0) {
+      throw new Error(`No batch record found for ${med.name}. Please reconcile stock first.`);
+    }
+    const targetBatch = medBatches.slice().sort((a, b) => {
+      const rank = (x: MedicineBatch) => {
+        if (
+          targetBatchNo &&
+          x.batch_number.trim().toLowerCase() === targetBatchNo.toLowerCase() &&
+          (!targetExpiry || x.expiry_date === targetExpiry)
+        ) {
+          return 0;
+        }
+        if (x.quantity_remaining > 0 && x.expiry_date >= todayStr) return 1;
+        if (x.quantity_remaining > 0) return 2;
+        if (x.is_opening_balance) return 3;
+        return 4;
+      };
+      const rDiff = rank(a) - rank(b);
+      if (rDiff !== 0) return rDiff;
+      if (a.quantity_remaining > 0 && b.quantity_remaining > 0) {
+        const expDiff = a.expiry_date.localeCompare(b.expiry_date);
+        if (expDiff !== 0) return expDiff;
+      }
+      const createdDiff = b.created_at.localeCompare(a.created_at);
+      if (createdDiff !== 0) return createdDiff;
+      return a.id.localeCompare(b.id);
+    })[0];
+
+    // HIGH-3: Use target batch's own recorded acquisition cost basis BEFORE mutating quantity_remaining
+    if (targetBatch.cost_remaining !== null && targetBatch.cost_remaining !== undefined) {
+      const added = computeLocalBatchOwnedAddedCost(
+        med,
+        targetBatch,
+        payload.quantityChange,
+        payload.movementType
+      );
+      targetBatch.cost_remaining = roundCurrency(targetBatch.cost_remaining + added);
+    }
+    targetBatch.quantity_remaining += payload.quantityChange;
+    targetBatch.updated_at = nowIso;
+    qtyAfter = syncLocalMedicineFromBatches(db, med);
+
+    firstMovementId = randomId('sm');
+    db.stock_movements.unshift({
+      id: firstMovementId,
+      user_id: 'local-pharmacist-1',
+      medicine_id: med.id,
+      batch_id: targetBatch.id,
+      medicine_name: med.name,
+      batch_number: targetBatch.batch_number,
+      expiry_date: targetBatch.expiry_date,
+      movement_type: payload.movementType,
+      quantity_before: qtyBefore,
+      quantity_changed: payload.quantityChange,
+      quantity_after: qtyAfter,
+      reference_id: med.id,
+      reference_type: refType,
+      reason: cleanReason,
+      notes: payload.notes?.trim() ?? '',
+      idempotency_key: idempotencyKey,
+      created_at: nowIso,
+    });
+  } else {
+    // MEDIUM-3: Multi-batch deduction mirroring PostgreSQL adjust_medicine_stock
+    // (honors target batch, expired-first for 'expired', FEFO order, per-batch
+    // :part:N stock_movements with batch_id, and proportional cost_remaining).
+    const medBatches = db.medicine_batches.filter((b) => b.medicine_id === med.id);
+    const totalBatchStock = medBatches.reduce((sum, b) => sum + b.quantity_remaining, 0);
+    if (totalBatchStock < Math.abs(payload.quantityChange)) {
+      throw new Error(
+        `Not enough stock for ${med.name} (available: ${totalBatchStock}, attempted change: ${payload.quantityChange}).`
+      );
+    }
+
+    let remToDeduct = Math.abs(payload.quantityChange);
+    const openBatches = medBatches
+      .filter((b) => b.quantity_remaining > 0)
+      .sort((a, b) => {
+        const rank = (x: MedicineBatch) => {
+          if (
+            targetBatchNo &&
+            x.batch_number.trim().toLowerCase() === targetBatchNo.toLowerCase() &&
+            (!targetExpiry || x.expiry_date === targetExpiry)
+          ) {
+            return 0;
+          }
+          if (payload.movementType === 'expired' && x.expiry_date < todayStr) return 1;
+          return 2;
+        };
+        const rDiff = rank(a) - rank(b);
+        if (rDiff !== 0) return rDiff;
+        const expDiff = a.expiry_date.localeCompare(b.expiry_date);
+        if (expDiff !== 0) return expDiff;
+        const createdDiff = a.created_at.localeCompare(b.created_at);
+        if (createdDiff !== 0) return createdDiff;
+        return a.id.localeCompare(b.id);
+      });
+
+    let partIdx = 0;
+    for (const batch of openBatches) {
+      if (remToDeduct <= 0) break;
+      const batchQtyBefore = batch.quantity_remaining;
+      const take = Math.min(remToDeduct, batchQtyBefore);
+      partIdx += 1;
+      const aggBefore = med.stock_quantity;
+
+      if (batch.cost_remaining !== null && batch.cost_remaining !== undefined) {
+        const sliceCost =
+          take === batchQtyBefore
+            ? roundCurrency(batch.cost_remaining)
+            : Math.min(
+                roundCurrency(batch.cost_remaining),
+                roundCurrency((batch.cost_remaining * take) / batchQtyBefore)
+              );
+        batch.cost_remaining = Math.max(0, roundCurrency(batch.cost_remaining - sliceCost));
+      }
+
+      batch.quantity_remaining -= take;
+      batch.updated_at = nowIso;
+      qtyAfter = syncLocalMedicineFromBatches(db, med);
+
+      const movId = randomId('sm');
+      if (!firstMovementId) firstMovementId = movId;
+      const sliceKey = partIdx === 1 ? idempotencyKey : `${idempotencyKey}:part:${partIdx}`;
+      db.stock_movements.unshift({
+        id: movId,
+        user_id: 'local-pharmacist-1',
+        medicine_id: med.id,
+        batch_id: batch.id,
+        medicine_name: med.name,
+        batch_number: batch.batch_number,
+        expiry_date: batch.expiry_date,
+        movement_type: payload.movementType,
+        quantity_before: aggBefore,
+        quantity_changed: -take,
+        quantity_after: qtyAfter,
+        reference_id: med.id,
+        reference_type: refType,
+        reason: cleanReason,
+        notes: payload.notes?.trim() ?? '',
+        idempotency_key: sliceKey,
+        created_at: nowIso,
+      });
+
+      remToDeduct -= take;
+    }
+
+    if (remToDeduct > 0) {
+      throw new Error(
+        `Could not allocate full deduction for ${med.name} across available batches.`
+      );
+    }
+  }
+  med.updated_at = nowIso;
   writeLocalDb(db);
 
   return {
-    movementId: movement.id,
+    movementId: firstMovementId,
     medicineId: med.id,
     stockQuantity: qtyAfter,
     quantityBefore: qtyBefore,
@@ -1823,8 +3291,17 @@ function mapSaleItemRow(row: any): SaleItem {
     quantity: Number(row.quantity),
     unit_price: Number(row.unit_price),
     unit_cost: Number(row.unit_cost),
+    cost_total:
+      row.cost_total !== null && row.cost_total !== undefined
+        ? Number(row.cost_total)
+        : null,
     line_total: Number(row.line_total),
     requires_prescription: Boolean(row.requires_prescription),
+    unit_type: (row.unit_type as SaleUnitType | undefined) ?? 'item',
+    units_deducted:
+      row.units_deducted !== null && row.units_deducted !== undefined
+        ? Number(row.units_deducted)
+        : Number(row.quantity),
   };
 }
 
@@ -1978,6 +3455,14 @@ function mapMedicineBatchRow(row: any): MedicineBatch {
     quantity_received: Number(row.quantity_received ?? 0),
     quantity_remaining: Number(row.quantity_remaining ?? 0),
     unit_cost: Number(row.unit_cost ?? 0),
+    total_acquisition_cost:
+      row.total_acquisition_cost !== null && row.total_acquisition_cost !== undefined
+        ? Number(row.total_acquisition_cost)
+        : null,
+    cost_remaining:
+      row.cost_remaining !== null && row.cost_remaining !== undefined
+        ? Number(row.cost_remaining)
+        : null,
     selling_price: Number(row.selling_price ?? 0),
     supplier_id: row.supplier_id ?? null,
     supplier_name: row.supplier_name ?? '',

@@ -36,10 +36,12 @@ import { useNotifications } from '../context/NotificationContext';
 import {
   formatShortGHS,
   formatTabletsPerStrip,
-  getBreakBulkConfig,
+  getBreakBulkConfigForMedicine,
+  getLegacyLocalBreakBulkConfig,
   removeBreakBulkConfig,
+  roundMoney,
   roundUpToNearestHalf,
-  saveBreakBulkConfig,
+  validateBreakBulkInputs,
   type BreakBulkConfig,
 } from '../lib/breakBulk';
 import {
@@ -58,6 +60,7 @@ import {
   type BatchFoundationStatus,
 } from '../lib/batchFoundation';
 import {
+  addBreakBulkMedicine,
   addMedicine,
   adjustMedicineStock,
   archiveMedicine,
@@ -69,6 +72,7 @@ import {
   loadSaleById,
   restoreMedicine,
   updateMedicine,
+  updateMedicineWithBreakBulk,
 } from '../lib/store';
 import {
   MEDICINE_CATEGORIES,
@@ -110,6 +114,7 @@ interface MedicineFormState {
   strength: string;
   sell_by_tablet_strip: boolean;
   pack_price: string;
+  pack_cost: string;
   tablets_in_pack: string;
   strips_in_pack: string;
   packs_in_stock: string;
@@ -133,6 +138,7 @@ const EMPTY_FORM: MedicineFormState = {
   strength: '',
   sell_by_tablet_strip: false,
   pack_price: '',
+  pack_cost: '',
   tablets_in_pack: '',
   strips_in_pack: '',
   packs_in_stock: '',
@@ -185,6 +191,8 @@ export function InventoryPage({
   const [form, setForm] = useState<MedicineFormState>(EMPTY_FORM);
   const [looseTablets, setLooseTablets] = useState(0);
   const [showCustomPrices, setShowCustomPrices] = useState(false);
+  const [legacyLocalBreakBulkNotice, setLegacyLocalBreakBulkNotice] = useState(false);
+  const [initialPackCost, setInitialPackCost] = useState('');
   const [formError, setFormError] = useState('');
   const [saving, setSaving] = useState(false);
 
@@ -436,13 +444,20 @@ export function InventoryPage({
     setForm(EMPTY_FORM);
     setLooseTablets(0);
     setShowCustomPrices(false);
+    setLegacyLocalBreakBulkNotice(false);
+    setInitialPackCost('');
     setFormError('');
     setFormOpen(true);
   };
 
   const openEditModal = (med: Medicine) => {
-    const bulkCfg = getBreakBulkConfig(med.id);
+    const dbBulkCfg = getBreakBulkConfigForMedicine(med);
+    const legacyBulkCfg = !dbBulkCfg && !med.break_bulk
+      ? getLegacyLocalBreakBulkConfig(med.id)
+      : null;
+    const bulkCfg = dbBulkCfg ?? legacyBulkCfg;
     setEditingMed(med);
+    setLegacyLocalBreakBulkNotice(Boolean(legacyBulkCfg));
     if (bulkCfg) {
       const autoStrip = roundUpToNearestHalf(
         (bulkCfg.packPrice / bulkCfg.stripsInPack) * 1.25
@@ -454,8 +469,18 @@ export function InventoryPage({
         bulkCfg.stripPrice !== autoStrip || bulkCfg.tabletPrice !== autoTablet;
       const estimatedPacks = Math.floor(med.stock_quantity / bulkCfg.tabletsInPack);
       const remainder = med.stock_quantity % bulkCfg.tabletsInPack;
+      const prefillPackCost = dbBulkCfg
+        ? med.pack_cost !== null && med.pack_cost !== undefined
+          ? Number(med.pack_cost).toFixed(2)
+          : med.cost_price > 0
+            ? roundMoney(med.cost_price * dbBulkCfg.tabletsInPack).toFixed(2)
+            : ''
+        : med.cost_price > 0
+          ? String(med.cost_price)
+          : '';
 
       setLooseTablets(remainder);
+      setInitialPackCost(dbBulkCfg ? prefillPackCost : '');
       setForm({
         ...EMPTY_FORM,
         name: med.name,
@@ -465,6 +490,7 @@ export function InventoryPage({
         strength: med.strength,
         sell_by_tablet_strip: true,
         pack_price: String(bulkCfg.packPrice),
+        pack_cost: prefillPackCost,
         tablets_in_pack: String(bulkCfg.tabletsInPack),
         strips_in_pack: String(bulkCfg.stripsInPack),
         packs_in_stock: String(estimatedPacks),
@@ -482,6 +508,7 @@ export function InventoryPage({
       setShowCustomPrices(isCustomized);
     } else {
       setLooseTablets(0);
+      setInitialPackCost('');
       setForm({
         ...EMPTY_FORM,
         name: med.name,
@@ -506,18 +533,26 @@ export function InventoryPage({
 
   const bulkCalc = useMemo(() => {
     const packPrice = Number(form.pack_price);
+    const packCost = form.pack_cost.trim() === '' ? null : Number(form.pack_cost);
     const tabletsInPack = Number(form.tablets_in_pack);
     const stripsInPack = Number(form.strips_in_pack);
     const packsInStock = Number(form.packs_in_stock);
 
+    const hasWholeCounts =
+      Number.isInteger(tabletsInPack) &&
+      tabletsInPack > 0 &&
+      Number.isInteger(stripsInPack) &&
+      stripsInPack > 0 &&
+      stripsInPack <= tabletsInPack;
+
+    const nonDivisibleRatio =
+      hasWholeCounts && tabletsInPack % stripsInPack !== 0;
+
     const hasValidPack =
       Number.isFinite(packPrice) &&
       packPrice > 0 &&
-      Number.isFinite(tabletsInPack) &&
-      tabletsInPack > 0 &&
-      Number.isFinite(stripsInPack) &&
-      stripsInPack > 0 &&
-      stripsInPack <= tabletsInPack;
+      hasWholeCounts &&
+      !nonDivisibleRatio;
 
     const tabletsPerStrip = hasValidPack ? tabletsInPack / stripsInPack : 0;
     const autoStripPrice = hasValidPack
@@ -527,7 +562,7 @@ export function InventoryPage({
       ? roundUpToNearestHalf((packPrice / tabletsInPack) * 1.5)
       : 0;
     const totalTablets =
-      Number.isFinite(tabletsInPack) &&
+      Number.isInteger(tabletsInPack) &&
       tabletsInPack > 0 &&
       Number.isFinite(packsInStock) &&
       packsInStock >= 0 &&
@@ -543,17 +578,23 @@ export function InventoryPage({
       showCustomPrices && form.custom_tablet_price.trim() !== ''
         ? Number(form.custom_tablet_price)
         : autoTabletPrice;
+    const tabletCost =
+      hasValidPack && packCost !== null && Number.isFinite(packCost) && packCost >= 0
+        ? roundMoney(packCost / tabletsInPack)
+        : null;
 
     return {
       hasValidPack,
+      nonDivisibleRatio,
       tabletsPerStrip,
       autoStripPrice,
       autoTabletPrice,
       stripPrice: Number.isFinite(stripPrice) ? stripPrice : autoStripPrice,
       tabletPrice: Number.isFinite(tabletPrice) ? tabletPrice : autoTabletPrice,
+      tabletCost,
       totalTablets,
       hasStock:
-        Number.isFinite(tabletsInPack) &&
+        Number.isInteger(tabletsInPack) &&
         tabletsInPack > 0 &&
         form.packs_in_stock.trim() !== '' &&
         Number.isFinite(packsInStock) &&
@@ -561,6 +602,7 @@ export function InventoryPage({
     };
   }, [
     form.pack_price,
+    form.pack_cost,
     form.tablets_in_pack,
     form.strips_in_pack,
     form.packs_in_stock,
@@ -573,10 +615,28 @@ export function InventoryPage({
   const handleToggleBulk = (enabled: boolean) => {
     setFormError('');
     setShowCustomPrices(false);
-    if (!enabled) setLooseTablets(0);
+    if (!enabled) {
+      setLooseTablets(0);
+      setLegacyLocalBreakBulkNotice(false);
+    }
     setForm((prev) => ({
       ...prev,
       sell_by_tablet_strip: enabled,
+      packs_in_stock:
+        enabled &&
+        prev.packs_in_stock.trim() === '' &&
+        editingMed &&
+        !editingMed.break_bulk
+          ? String(Math.max(0, editingMed.stock_quantity))
+          : prev.packs_in_stock,
+      pack_cost:
+        enabled &&
+        prev.pack_cost.trim() === '' &&
+        editingMed &&
+        !editingMed.break_bulk &&
+        editingMed.cost_price > 0
+          ? String(editingMed.cost_price)
+          : prev.pack_cost,
       custom_strip_price: '',
       custom_tablet_price: '',
     }));
@@ -613,25 +673,52 @@ export function InventoryPage({
     let sellingPrice: number;
     let costPrice: number;
     let stockQty: number;
+    let parsedPackCost: number | null = null;
+    let validatedTabletsPerStrip = 0;
 
     if (form.sell_by_tablet_strip) {
       const packPrice = Number(form.pack_price);
       const tabletsInPack = Number(form.tablets_in_pack);
       const stripsInPack = Number(form.strips_in_pack);
       const packsInStock = Number(form.packs_in_stock);
+      parsedPackCost = form.pack_cost.trim() === '' ? null : Number(form.pack_cost);
 
-      if (!Number.isFinite(packPrice) || packPrice <= 0) {
-        return setFormError('Please enter a valid Pack Price.');
+      const bulkValidation = validateBreakBulkInputs({
+        packPrice,
+        tabletsInPack,
+        stripsInPack,
+        stripPrice: bulkCalc.stripPrice,
+        tabletPrice: bulkCalc.tabletPrice,
+        packCost: parsedPackCost,
+      });
+      if (!bulkValidation.valid) {
+        return setFormError(bulkValidation.error);
       }
-      if (!Number.isInteger(tabletsInPack) || tabletsInPack <= 0) {
-        return setFormError('Please enter a valid number of Tablets in 1 Pack.');
+
+      if (
+        editingMed &&
+        !editingMed.break_bulk &&
+        editingMed.cost_price > 0 &&
+        parsedPackCost === null
+      ) {
+        return setFormError(
+          'Please confirm the Pack Cost Price (GH¢) before enabling Break-Bulk on a medicine with an existing cost price.'
+        );
       }
-      if (!Number.isInteger(stripsInPack) || stripsInPack <= 0) {
-        return setFormError('Please enter a valid number of Strips in 1 Pack.');
+
+      if (
+        editingMed &&
+        editingMed.break_bulk &&
+        editingMed.units_per_pack &&
+        editingMed.units_per_pack !== tabletsInPack &&
+        editingMed.cost_price > 0 &&
+        parsedPackCost === null
+      ) {
+        return setFormError(
+          'Please re-confirm Pack Cost Price (GH¢) when changing Tablets in 1 Pack so per-tablet and batch costs remain accurate.'
+        );
       }
-      if (stripsInPack > tabletsInPack) {
-        return setFormError('Strips in 1 Pack cannot be more than Tablets in 1 Pack.');
-      }
+
       if (
         form.packs_in_stock.trim() === '' ||
         !Number.isInteger(packsInStock) ||
@@ -639,21 +726,21 @@ export function InventoryPage({
       ) {
         return setFormError('Please enter how many packs you have in stock.');
       }
-      if (
-        showCustomPrices &&
-        (!Number.isFinite(bulkCalc.stripPrice) ||
-          bulkCalc.stripPrice < 0 ||
-          !Number.isFinite(bulkCalc.tabletPrice) ||
-          bulkCalc.tabletPrice < 0)
-      ) {
-        return setFormError('Please enter valid Strip and Tablet prices.');
-      }
 
-      // UI-only: saves compatible values into existing Supabase columns without schema changes.
+      validatedTabletsPerStrip = bulkValidation.tabletsPerStrip;
       sellingPrice = bulkCalc.tabletPrice;
-      costPrice = editingMed ? editingMed.cost_price : 0;
+      costPrice =
+        bulkValidation.tabletCost ??
+        (editingMed && editingMed.break_bulk ? editingMed.cost_price : 0);
       stockQty = packsInStock * tabletsInPack + looseTablets;
     } else {
+      // M3: Refuse disabling Break-Bulk while open tablet stock remains
+      if (editingMed?.break_bulk && editingMed.stock_quantity > 0) {
+        return setFormError(
+          `Cannot disable Break-Bulk while ${editingMed.stock_quantity} tablet(s) remain in open stock. Sell or reconcile the remaining tablet stock to 0 first so pack/item pricing and batch costs are not silently reinterpreted.`
+        );
+      }
+
       sellingPrice = Number(form.selling_price);
       costPrice = form.cost_price.trim() === '' ? 0 : Number(form.cost_price);
       stockQty = Number(form.stock_quantity);
@@ -691,40 +778,118 @@ export function InventoryPage({
         supplier_name: matchedSupplier ? matchedSupplier.name : form.supplier_name,
         requires_prescription: form.requires_prescription,
       };
-      const saved = editingMed
-        ? await updateMedicine(
-            editingMed.id,
+
+      let saved: Medicine;
+      if (!editingMed) {
+        if (form.sell_by_tablet_strip) {
+          // H1: Single atomic RPC for new Break-Bulk medicine (zero half-created rows)
+          saved = await addBreakBulkMedicine(
             {
-              ...payload,
-              // Preserve current stock during metadata edit; record stock changes atomically below.
-              stock_quantity: editingMed.stock_quantity,
+              name: form.name,
+              generic_name: form.generic_name,
+              brand: form.brand,
+              category: form.category,
+              strength: form.strength,
+              stock_quantity: stockQty,
+              batch_number: form.batch_number,
+              expiry_date: form.expiry_date,
+              supplier_id: matchedSupplier ? matchedSupplier.id : null,
+              supplier_name: matchedSupplier ? matchedSupplier.name : form.supplier_name,
+              requires_prescription: form.requires_prescription,
+              unitsPerPack: Number(form.tablets_in_pack),
+              tabletsPerStrip: validatedTabletsPerStrip,
+              packPrice: Number(form.pack_price),
+              stripPrice: bulkCalc.stripPrice,
+              tabletPrice: bulkCalc.tabletPrice,
+              packCost: parsedPackCost,
             },
-            { lockBatchFields }
-          )
-        : await addMedicine(payload, addMedIdemKey || createMovementIdempotencyKey('create_med'));
+            addMedIdemKey || createMovementIdempotencyKey('create_med')
+          );
+          removeBreakBulkConfig(saved.id);
+        } else {
+          saved = await addMedicine(
+            payload,
+            addMedIdemKey || createMovementIdempotencyKey('create_med')
+          );
+          removeBreakBulkConfig(saved.id);
+        }
+      } else if (form.sell_by_tablet_strip || editingMed.break_bulk) {
+        // Issue 1 + Issue 2: Single atomic RPC for ALL existing-medicine Break-Bulk
+        // conversions, edits, and disabling (rolls back ALL changes on any error).
+        const packSizeChanged = Boolean(
+          editingMed.break_bulk &&
+            editingMed.units_per_pack &&
+            editingMed.units_per_pack !== Number(form.tablets_in_pack)
+        );
+        const packCostExplicitlyChanged =
+          form.pack_cost.trim() !== initialPackCost.trim();
+        const effectivePackCost =
+          form.sell_by_tablet_strip &&
+          (!editingMed.break_bulk || packSizeChanged || packCostExplicitlyChanged)
+            ? parsedPackCost
+            : null;
 
-      if (editingMed && stockQty !== editingMed.stock_quantity) {
-        const delta = stockQty - editingMed.stock_quantity;
-        await adjustMedicineStock({
+        const isInitialBreakBulkConversion = Boolean(
+          !editingMed.break_bulk && form.sell_by_tablet_strip
+        );
+        // Always pass targetStockQuantity on initial Ordinary -> Break-Bulk conversion
+        // even when numeric old stock === numeric new tablets (e.g. 30 packs vs 30 tablets)
+        // so the server performs per-batch pack->tablet conversion AND any post-conversion
+        // stock reconciliation atomically.
+        const shouldSendTargetStock =
+          isInitialBreakBulkConversion || stockQty !== editingMed.stock_quantity;
+
+        saved = await updateMedicineWithBreakBulk({
           medicineId: editingMed.id,
-          movementType: 'manual_adjustment',
-          quantityChange: delta,
-          reason: 'Updated from Edit Medicine',
-          notes: `Changed from ${editingMed.stock_quantity} to ${stockQty}`,
-          idempotencyKey: createMovementIdempotencyKey('edit_med'),
+          name: form.name,
+          generic_name: form.generic_name,
+          brand: form.brand,
+          category: form.category,
+          strength: form.strength,
+          supplier_id: matchedSupplier ? matchedSupplier.id : null,
+          supplier_name: matchedSupplier ? matchedSupplier.name : form.supplier_name,
+          requires_prescription: form.requires_prescription,
+          breakBulk: form.sell_by_tablet_strip,
+          unitsPerPack: form.sell_by_tablet_strip ? Number(form.tablets_in_pack) : null,
+          tabletsPerStrip: form.sell_by_tablet_strip ? validatedTabletsPerStrip : null,
+          packPrice: form.sell_by_tablet_strip ? Number(form.pack_price) : null,
+          stripPrice: form.sell_by_tablet_strip ? bulkCalc.stripPrice : null,
+          tabletPrice: form.sell_by_tablet_strip ? bulkCalc.tabletPrice : null,
+          packCost: effectivePackCost,
+          ordinarySellingPrice: form.sell_by_tablet_strip ? null : sellingPrice,
+          ordinaryCostPrice: form.sell_by_tablet_strip ? null : costPrice,
+          targetStockQuantity: shouldSendTargetStock ? stockQty : null,
+          stockAdjustmentReason: isInitialBreakBulkConversion
+            ? 'Post-conversion stock reconciliation from Edit Medicine'
+            : 'Updated from Edit Medicine',
+          idempotencyKey: shouldSendTargetStock
+            ? createMovementIdempotencyKey('edit_med')
+            : null,
         });
-      }
-
-      if (form.sell_by_tablet_strip) {
-        saveBreakBulkConfig(saved.id, {
-          packPrice: Number(form.pack_price),
-          tabletsInPack: Number(form.tablets_in_pack),
-          stripsInPack: Number(form.strips_in_pack),
-          tabletsPerStrip: Number(form.tablets_in_pack) / Number(form.strips_in_pack),
-          stripPrice: bulkCalc.stripPrice,
-          tabletPrice: bulkCalc.tabletPrice,
-        });
+        removeBreakBulkConfig(saved.id);
       } else {
+        // Ordinary medicine editing (break_bulk = false -> false): completely preserved
+        saved = await updateMedicine(
+          editingMed.id,
+          {
+            ...payload,
+            // Preserve current stock during metadata edit; record stock changes atomically below.
+            stock_quantity: editingMed.stock_quantity,
+          },
+          { lockBatchFields }
+        );
+
+        if (stockQty !== editingMed.stock_quantity) {
+          const delta = stockQty - editingMed.stock_quantity;
+          await adjustMedicineStock({
+            medicineId: editingMed.id,
+            movementType: 'manual_adjustment',
+            quantityChange: delta,
+            reason: 'Updated from Edit Medicine',
+            notes: `Changed from ${editingMed.stock_quantity} to ${stockQty}`,
+            idempotencyKey: createMovementIdempotencyKey('edit_med'),
+          });
+        }
         removeBreakBulkConfig(saved.id);
       }
 
@@ -732,6 +897,7 @@ export function InventoryPage({
       const stockChanged = Boolean(editingMed && stockQty !== editingMed.stock_quantity);
 
       setFormOpen(false);
+      setLegacyLocalBreakBulkNotice(false);
       setAddMedIdemKey('');
       setHistoryRefreshKey((k) => k + 1);
       await onRefresh();
@@ -981,7 +1147,7 @@ export function InventoryPage({
     }
   };
 
-  const restockBulkConfig = restockMed ? getBreakBulkConfig(restockMed.id) : null;
+  const restockBulkConfig = restockMed ? getBreakBulkConfigForMedicine(restockMed) : null;
   const restockAddedUnits = (() => {
     const n = Number(restockQty);
     if (!Number.isFinite(n) || n <= 0) return 0;
@@ -1646,7 +1812,7 @@ export function InventoryPage({
                     {filtered.map((med) => {
                       const expiryStatus = getExpiryStatus(med.expiry_date);
                       const low = isLowStock(med.stock_quantity);
-                      const bulkConfig = getBreakBulkConfig(med.id);
+                      const bulkConfig = getBreakBulkConfigForMedicine(med);
                       const medBatches = getBatchesForMedicine(med);
                       const batchesExpanded = expandedBatchIds.has(med.id);
                       return (
@@ -1891,7 +2057,7 @@ export function InventoryPage({
             {filtered.map((med) => {
               const expiryStatus = getExpiryStatus(med.expiry_date);
               const low = isLowStock(med.stock_quantity);
-              const bulkConfig = getBreakBulkConfig(med.id);
+              const bulkConfig = getBreakBulkConfigForMedicine(med);
               const stripeColor =
                 expiryStatus === 'expired'
                   ? 'bg-red-600'
@@ -2380,6 +2546,15 @@ export function InventoryPage({
 
                 {form.sell_by_tablet_strip ? (
                   <div className="space-y-4 rounded-2xl border-2 border-teal-200 bg-teal-50/50 p-4 dark:border-teal-800/70 dark:bg-teal-950/35 sm:col-span-2">
+                    {legacyLocalBreakBulkNotice && (
+                      <div className="flex items-start gap-2 rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs font-semibold text-amber-950 dark:border-amber-700/80 dark:bg-amber-950/50 dark:text-amber-200">
+                        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                        <span>
+                          Legacy browser-only Break-Bulk settings were detected for this medicine. Review the Pack Cost Price below and click Save Changes to store them in the database.
+                        </span>
+                      </div>
+                    )}
+
                     <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                       <div>
                         <label className="mb-1 block text-sm font-bold text-slate-800 dark:text-slate-200">
@@ -2397,6 +2572,45 @@ export function InventoryPage({
                           className="h-12 w-full rounded-xl border border-slate-300 bg-white px-3.5 text-base text-slate-900 outline-none focus:border-teal-600 focus:ring-2 focus:ring-teal-200 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:focus:border-teal-500 dark:focus:ring-teal-900"
                           required
                         />
+                      </div>
+
+                      <div>
+                        <label className="mb-1 block text-sm font-bold text-slate-800 dark:text-slate-200">
+                          Pack Cost Price (GH¢){' '}
+                          {editingMed && !editingMed.break_bulk && editingMed.cost_price > 0 ? (
+                            <span className="text-amber-700 dark:text-amber-300">*</span>
+                          ) : (
+                            <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+                              (optional)
+                            </span>
+                          )}
+                        </label>
+                        <input
+                          type="number"
+                          min="0"
+                          step="0.01"
+                          value={form.pack_cost}
+                          onChange={(e) =>
+                            setForm({ ...form, pack_cost: e.target.value })
+                          }
+                          placeholder="e.g. 50.00"
+                          className="h-12 w-full rounded-xl border border-slate-300 bg-white px-3.5 text-base text-slate-900 outline-none focus:border-teal-600 focus:ring-2 focus:ring-teal-200 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:focus:border-teal-500 dark:focus:ring-teal-900"
+                          required={Boolean(
+                            editingMed && !editingMed.break_bulk && editingMed.cost_price > 0
+                          )}
+                        />
+                        <p className="mt-1 text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                          {editingMed?.break_bulk
+                            ? bulkCalc.tabletCost !== null &&
+                              form.pack_cost.trim() !== initialPackCost.trim()
+                              ? `Default future cost: ${formatGHS(bulkCalc.tabletCost)}/tablet (existing open & depleted batch acquisition costs remain preserved).`
+                              : 'Reference cost for future purchases — existing batch acquisition costs are never overwritten.'
+                            : bulkCalc.tabletCost !== null
+                              ? `Computed per-tablet cost: ${formatGHS(bulkCalc.tabletCost)} (must match existing open batch cost to convert open stock safely)`
+                              : editingMed && !editingMed.break_bulk && editingMed.cost_price > 0
+                                ? 'Enter the exact original Pack Cost Price matching open stock so per-tablet conversion is unambiguous.'
+                                : 'Wholesale cost for 1 full pack — per-tablet cost is calculated automatically.'}
+                        </p>
                       </div>
 
                       <div>
@@ -2435,7 +2649,7 @@ export function InventoryPage({
                         />
                       </div>
 
-                      <div>
+                      <div className="sm:col-span-2">
                         <label className="mb-1 block text-sm font-bold text-slate-800 dark:text-slate-200">
                           Stock - How many packs do you have? *
                         </label>
@@ -2451,8 +2665,49 @@ export function InventoryPage({
                           className="h-12 w-full rounded-xl border border-slate-300 bg-white px-3.5 text-base text-slate-900 outline-none focus:border-teal-600 focus:ring-2 focus:ring-teal-200 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:focus:border-teal-500 dark:focus:ring-teal-900"
                           required
                         />
+                        {editingMed &&
+                          !editingMed.break_bulk &&
+                          editingMed.stock_quantity > 0 &&
+                          bulkCalc.hasValidPack && (
+                            <p
+                              className={`mt-1.5 rounded-xl px-3 py-2 text-xs font-semibold ${
+                                bulkCalc.hasStock &&
+                                bulkCalc.totalTablets !==
+                                  editingMed.stock_quantity *
+                                    Number(form.tablets_in_pack)
+                                  ? 'border border-amber-300 bg-amber-50 text-amber-950 dark:border-amber-700/80 dark:bg-amber-950/50 dark:text-amber-200'
+                                  : 'bg-teal-100/70 text-teal-900 dark:bg-teal-900/40 dark:text-teal-200'
+                              }`}
+                            >
+                              {bulkCalc.hasStock &&
+                              bulkCalc.totalTablets !==
+                                editingMed.stock_quantity *
+                                  Number(form.tablets_in_pack)
+                                ? `Unit conversion notice: ${editingMed.stock_quantity} recorded pack(s) will first convert across open batches to ${(
+                                    editingMed.stock_quantity *
+                                    Number(form.tablets_in_pack)
+                                  ).toLocaleString('en-GH')} tablets, then record a ${(
+                                    bulkCalc.totalTablets -
+                                    editingMed.stock_quantity *
+                                      Number(form.tablets_in_pack)
+                                  ).toLocaleString('en-GH')} tablet reconciliation adjustment to match your entered ${bulkCalc.totalTablets.toLocaleString('en-GH')} tablets.`
+                                : `Converting ${editingMed.stock_quantity} existing pack(s) across open batches to ${(
+                                    editingMed.stock_quantity *
+                                    Number(form.tablets_in_pack)
+                                  ).toLocaleString('en-GH')} base tablets (exact acquisition cost preserved; not recorded as a new purchase).`}
+                            </p>
+                          )}
                       </div>
                     </div>
+
+                    {bulkCalc.nonDivisibleRatio && (
+                      <div className="flex items-start gap-2 rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs font-bold text-red-700 dark:border-red-800/70 dark:bg-red-950/60 dark:text-red-300">
+                        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                        <span>
+                          Tablets in 1 Pack ({form.tablets_in_pack}) must divide evenly by Strips in 1 Pack ({form.strips_in_pack}) so every strip contains a whole number of tablets.
+                        </span>
+                      </div>
+                    )}
 
                     {bulkCalc.hasValidPack && (
                       <div className="space-y-2 rounded-2xl bg-white p-4 ring-1 ring-teal-200 dark:bg-slate-900 dark:ring-teal-800/80">
@@ -2503,7 +2758,7 @@ export function InventoryPage({
                               </label>
                               <input
                                 type="number"
-                                min="0"
+                                min="0.01"
                                 step="0.01"
                                 value={form.custom_strip_price}
                                 onChange={(e) =>
@@ -2521,7 +2776,7 @@ export function InventoryPage({
                               </label>
                               <input
                                 type="number"
-                                min="0"
+                                min="0.01"
                                 step="0.01"
                                 value={form.custom_tablet_price}
                                 onChange={(e) =>
@@ -2540,6 +2795,18 @@ export function InventoryPage({
                   </div>
                 ) : (
                   <>
+                    {editingMed?.break_bulk && editingMed.stock_quantity > 0 && (
+                      <div className="sm:col-span-2 flex items-start gap-2 rounded-2xl border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs font-semibold text-amber-950 dark:border-amber-700/80 dark:bg-amber-950/50 dark:text-amber-200">
+                        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                        <span>
+                          Break-Bulk cannot be disabled while{' '}
+                          <span className="font-extrabold">
+                            {editingMed.stock_quantity} tablet(s)
+                          </span>{' '}
+                          remain in open stock. Sell or adjust remaining stock to 0 first so existing tablets are not silently reinterpreted as ordinary packs/items.
+                        </span>
+                      </div>
+                    )}
                     <div>
                       <label className="mb-1 block text-sm font-bold text-slate-700 dark:text-slate-300">
                         Stock Quantity *

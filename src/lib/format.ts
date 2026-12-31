@@ -1,3 +1,4 @@
+import { formatSaleUnitWord, roundMoney } from './breakBulk';
 import type { ExpiryStatus, Medicine, PharmacyProfile, Sale, Supplier } from '../types';
 
 export const LOW_STOCK_THRESHOLD = 5;
@@ -125,8 +126,27 @@ export function buildReceiptWhatsAppText(sale: Sale, profile: PharmacyProfile): 
     const title = item.strength
       ? `${item.medicine_name} (${item.strength})`
       : item.medicine_name;
+    const unitQtyLabel =
+      item.unit_type && item.unit_type !== 'item'
+        ? `${item.quantity} ${formatSaleUnitWord(item.unit_type, item.quantity)}`
+        : String(item.quantity);
+    const isSplitUnitPortion =
+      Boolean(item.unit_type && item.unit_type !== 'item') &&
+      roundMoney(item.quantity * item.unit_price) !== roundMoney(item.line_total);
+    const deductedNote =
+      (item.unit_type === 'strip' || item.unit_type === 'pack') &&
+      typeof item.units_deducted === 'number' &&
+      item.units_deducted > 0
+        ? ` (${item.units_deducted} ${item.units_deducted === 1 ? 'tablet' : 'tablets'})`
+        : '';
     lines.push(`${idx + 1}. ${title}`);
-    lines.push(`   Qty: ${item.quantity} x ${formatGHS(item.unit_price)} = ${formatGHS(item.line_total)}`);
+    if (isSplitUnitPortion) {
+      lines.push(`   Qty: ${unitQtyLabel} (split batch portion) = ${formatGHS(item.line_total)}`);
+    } else {
+      lines.push(
+        `   Qty: ${unitQtyLabel} x ${formatGHS(item.unit_price)} = ${formatGHS(item.line_total)}${deductedNote}`
+      );
+    }
     if (item.dosage_instruction) {
       lines.push(`   Dosage: ${item.dosage_instruction}`);
     }

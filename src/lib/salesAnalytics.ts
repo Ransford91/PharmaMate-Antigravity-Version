@@ -1,5 +1,6 @@
+import { formatSaleUnitWord } from './breakBulk';
 import { getStartOfMonth, getStartOfWeek, isSameLocalDay } from './format';
-import type { PaymentMethod, Sale, SaleItem } from '../types';
+import type { PaymentMethod, Sale, SaleItem, SaleUnitType } from '../types';
 
 export type SalesDateRangeFilter = 'today' | 'week' | 'month';
 
@@ -9,6 +10,7 @@ export interface ConsolidatedSaleMedicine {
   label: string;
   genericName: string;
   quantity: number;
+  unitSummary: string;
   lineTotal: number;
   batchNumbers: string[];
 }
@@ -134,7 +136,20 @@ export function getSaleItemMedicineGroupKey(
 export function buildTransactionMedicineSummary(
   sale: Pick<Sale, 'items'>
 ): TransactionMedicineSummary {
-  const grouped = new Map<string, ConsolidatedSaleMedicine>();
+  interface MutableConsolidated {
+    key: string;
+    medicineId: string | null;
+    label: string;
+    genericName: string;
+    quantity: number;
+    lineTotal: number;
+    batchNumbers: string[];
+    unitCounts: Map<SaleUnitType, number>;
+    totalBaseTablets: number;
+    hasStripOrPack: boolean;
+  }
+
+  const grouped = new Map<string, MutableConsolidated>();
   const seenItemIds = new Set<string>();
 
   for (const item of sale.items ?? []) {
@@ -146,15 +161,26 @@ export function buildTransactionMedicineSummary(
     const qty = Number(item.quantity) || 0;
     const lineTotal = Number(item.line_total) || 0;
     const batch = (item.batch_number ?? '').trim();
+    const unitType: SaleUnitType = item.unit_type ?? 'item';
+    const baseDeducted =
+      unitType === 'strip' || unitType === 'pack'
+        ? Number(item.units_deducted ?? qty) || 0
+        : qty;
 
     const existing = grouped.get(key);
     if (existing) {
       existing.quantity += qty;
       existing.lineTotal = roundMoney(existing.lineTotal + lineTotal);
+      existing.unitCounts.set(unitType, (existing.unitCounts.get(unitType) ?? 0) + qty);
+      existing.totalBaseTablets += baseDeducted;
+      if (unitType === 'strip' || unitType === 'pack') {
+        existing.hasStripOrPack = true;
+      }
       if (batch && !existing.batchNumbers.includes(batch)) {
         existing.batchNumbers.push(batch);
       }
     } else {
+      const unitCounts = new Map<SaleUnitType, number>([[unitType, qty]]);
       grouped.set(key, {
         key,
         medicineId: item.medicine_id ?? null,
@@ -163,11 +189,45 @@ export function buildTransactionMedicineSummary(
         quantity: qty,
         lineTotal: roundMoney(lineTotal),
         batchNumbers: batch ? [batch] : [],
+        unitCounts,
+        totalBaseTablets: baseDeducted,
+        hasStripOrPack: unitType === 'strip' || unitType === 'pack',
       });
     }
   }
 
-  const items = Array.from(grouped.values());
+  const items: ConsolidatedSaleMedicine[] = Array.from(grouped.values()).map((entry) => {
+    const unitTypes = Array.from(entry.unitCounts.keys());
+    let unitSummary: string;
+    if (unitTypes.length === 1 && unitTypes[0] === 'item') {
+      unitSummary = formatUnitsLabel(entry.quantity);
+    } else {
+      const order: SaleUnitType[] = ['pack', 'strip', 'tablet', 'item'];
+      const parts: string[] = [];
+      for (const u of order) {
+        const count = entry.unitCounts.get(u);
+        if (count && count > 0) {
+          parts.push(`${count} ${formatSaleUnitWord(u, count)}`);
+        }
+      }
+      const joined = parts.join(', ');
+      unitSummary =
+        entry.hasStripOrPack && entry.totalBaseTablets > 0
+          ? `${joined} (${entry.totalBaseTablets} ${entry.totalBaseTablets === 1 ? 'tablet' : 'tablets'})`
+          : joined || formatUnitsLabel(entry.quantity);
+    }
+
+    return {
+      key: entry.key,
+      medicineId: entry.medicineId,
+      label: entry.label,
+      genericName: entry.genericName,
+      quantity: entry.quantity,
+      unitSummary,
+      lineTotal: entry.lineTotal,
+      batchNumbers: entry.batchNumbers,
+    };
+  });
   const primary = items[0] ?? null;
   const additionalCount = Math.max(0, items.length - 1);
   const totalUnits = items.reduce((sum, item) => sum + item.quantity, 0);
@@ -345,7 +405,11 @@ export function buildDailyMedicineSummary(
 
       const key = getSaleItemMedicineGroupKey(item);
       const label = formatSaleItemMedicineLabel(item);
-      const qty = Number(item.quantity) || 0;
+      const unitType: SaleUnitType = item.unit_type ?? 'item';
+      const qty =
+        unitType === 'strip' || unitType === 'pack'
+          ? Number(item.units_deducted ?? item.quantity) || 0
+          : Number(item.quantity) || 0;
       const lineTotal = Number(item.line_total) || 0;
       const batchKey = (item.batch_id ?? '').trim() || (item.batch_number ?? '').trim();
 
@@ -413,6 +477,62 @@ export function buildDailyMedicineSummary(
     collectedTotal,
     creditUnpaid,
   };
+}
+
+export interface TopSellingMedicineEntry {
+  key: string;
+  name: string;
+  quantity: number;
+  revenue: number;
+}
+
+/**
+ * MEDIUM-1: Aggregates Top-N selling medicines for the current week using
+ * consistent base units (`units_deducted` for 'strip' / 'pack' rows and
+ * `quantity` for 'tablet' / 'item' rows) so packs, strips, and tablets rank
+ * and sum consistently with Daily Sales Summary.
+ */
+export function buildWeeklyTopSellingMedicines(
+  sales: Sale[],
+  referenceNow: Date = new Date(),
+  limit = 5
+): TopSellingMedicineEntry[] {
+  const weekStart = getStartOfWeek(referenceNow);
+  const medTotals = new Map<string, TopSellingMedicineEntry>();
+  const seenItemIds = new Set<string>();
+
+  for (const sale of sales) {
+    if (sale.status === 'voided') continue;
+    const saleDate = new Date(sale.created_at);
+    if (Number.isNaN(saleDate.getTime()) || saleDate < weekStart) continue;
+
+    for (const item of sale.items ?? []) {
+      if (item.id && seenItemIds.has(item.id)) continue;
+      if (item.id) seenItemIds.add(item.id);
+
+      const key = getSaleItemMedicineGroupKey(item);
+      const unitType: SaleUnitType = item.unit_type ?? 'item';
+      const baseQty =
+        unitType === 'strip' || unitType === 'pack'
+          ? Number(item.units_deducted ?? item.quantity) || 0
+          : Number(item.quantity) || 0;
+      const lineTotal = Number(item.line_total) || 0;
+
+      const prev = medTotals.get(key) ?? {
+        key,
+        name: formatSaleItemMedicineLabel(item),
+        quantity: 0,
+        revenue: 0,
+      };
+      prev.quantity += baseQty;
+      prev.revenue = roundMoney(prev.revenue + lineTotal);
+      medTotals.set(key, prev);
+    }
+  }
+
+  return Array.from(medTotals.values())
+    .sort((a, b) => b.quantity - a.quantity || b.revenue - a.revenue || a.name.localeCompare(b.name))
+    .slice(0, Math.max(0, limit));
 }
 
 export function paginateItems<T>(

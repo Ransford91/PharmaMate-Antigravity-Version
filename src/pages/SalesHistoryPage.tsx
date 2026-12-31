@@ -28,7 +28,6 @@ import {
 import {
   buildTransactionMedicineSummary,
   filterSalesHistory,
-  formatUnitsLabel,
   paginateItems,
   type SalesDateRangeFilter,
 } from '../lib/salesAnalytics';
@@ -572,7 +571,7 @@ export function SalesHistoryPage({
                                         <span>
                                           {medSummary.primary.label} —{' '}
                                           <span className="font-semibold text-slate-600 tabular-nums dark:text-slate-300">
-                                            {formatUnitsLabel(medSummary.primary.quantity)}
+                                            {medSummary.primary.unitSummary}
                                           </span>
                                         </span>
                                       </p>
@@ -610,7 +609,7 @@ export function SalesHistoryPage({
                                               <span className="font-semibold text-slate-800 dark:text-slate-200">
                                                 {item.label}{' '}
                                                 <span className="font-medium text-slate-500 tabular-nums dark:text-slate-400">
-                                                  • {formatUnitsLabel(item.quantity)}
+                                                  • {item.unitSummary}
                                                 </span>
                                               </span>
                                               <span className="shrink-0 font-bold text-slate-700 tabular-nums dark:text-slate-300">
@@ -628,7 +627,7 @@ export function SalesHistoryPage({
                                         <span>{medSummary.primary.label}</span>
                                       </p>
                                       <p className="pl-5 text-xs font-medium text-slate-500 tabular-nums dark:text-slate-400">
-                                        {formatUnitsLabel(medSummary.primary.quantity)}
+                                        {medSummary.primary.unitSummary}
                                       </p>
                                     </>
                                   )}
@@ -762,7 +761,7 @@ export function SalesHistoryPage({
                                     <span>
                                       {medSummary.primary.label} —{' '}
                                       <span className="font-semibold text-slate-600 tabular-nums dark:text-slate-300">
-                                        {formatUnitsLabel(medSummary.primary.quantity)}
+                                        {medSummary.primary.unitSummary}
                                       </span>
                                     </span>
                                   </p>
@@ -800,7 +799,7 @@ export function SalesHistoryPage({
                                           <span className="font-semibold text-slate-800 dark:text-slate-200">
                                             {item.label}{' '}
                                             <span className="font-medium text-slate-500 tabular-nums dark:text-slate-400">
-                                              • {formatUnitsLabel(item.quantity)}
+                                              • {item.unitSummary}
                                             </span>
                                           </span>
                                           <span className="shrink-0 font-bold text-slate-700 tabular-nums dark:text-slate-300">
@@ -818,7 +817,7 @@ export function SalesHistoryPage({
                                     <span>{medSummary.primary.label}</span>
                                   </p>
                                   <p className="pl-5 text-xs font-medium text-slate-500 tabular-nums dark:text-slate-400">
-                                    {formatUnitsLabel(medSummary.primary.quantity)}
+                                    {medSummary.primary.unitSummary}
                                   </p>
                                 </>
                               )}

@@ -150,7 +150,8 @@ export function registerSupabaseMockHooks() {
         (specifier === './format' ||
           specifier === './localSeed' ||
           specifier === './batchFoundation' ||
-          specifier === './checkoutPayment') &&
+          specifier === './checkoutPayment' ||
+          specifier === './breakBulk') &&
         parent.includes('/src/lib/')
       ) {
         const resolved = path.join(
